@@ -52,6 +52,12 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           FORCE_DEPLOY: ${{ inputs.force_deploy || 'false' }}
+          ME_D1_DATABASE_ID: ${{ vars.ME_D1_DATABASE_ID }}
+          ME_D1_DATABASE_NAME: ${{ vars.ME_D1_DATABASE_NAME || 'me-graphrag' }}
+          ME_WORKERS_AI_MODEL: ${{ vars.ME_WORKERS_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fp8-fast' }}
+          ME_LLM_BASE_URL: ${{ vars.ME_LLM_BASE_URL || 'https://inference-api.nousresearch.com/v1' }}
+          ME_LLM_MODEL: ${{ vars.ME_LLM_MODEL || 'upstage/solar-mini-4-5:free' }}
+          ME_VECTORIZE_INDEX: ${{ vars.ME_VECTORIZE_INDEX }}
         run: python3 scripts/sync_drive_to_pages.py
 
       - name: Set up Node.js (only when deployment is needed)
@@ -70,15 +76,23 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if ! wrangler pages deploy dist/middle_east \
-            --project-name=literature-on-middle-east-studies \
-            --branch=main \
-            --commit-dirty=true; then
+          deploy_me() {
+            if [ -f cloudflare/me/wrangler.generated.toml ]; then
+              wrangler pages deploy \
+                --config cloudflare/me/wrangler.generated.toml \
+                --project-name=literature-on-middle-east-studies \
+                --branch=main \
+                --commit-dirty=true
+            else
+              wrangler pages deploy dist/middle_east \
+                --project-name=literature-on-middle-east-studies \
+                --branch=main \
+                --commit-dirty=true
+            fi
+          }
+          if ! deploy_me; then
             wrangler pages project create literature-on-middle-east-studies --production-branch=main || true
-            wrangler pages deploy dist/middle_east \
-              --project-name=literature-on-middle-east-studies \
-              --branch=main \
-              --commit-dirty=true
+            deploy_me
           fi
 
       - name: Deploy Literature on Autism Research
