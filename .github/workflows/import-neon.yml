@@ -1,0 +1,40 @@
+name: Import Middle East GraphRAG into Neon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: import-neon
+  cancel-in-progress: false
+
+jobs:
+  import-neon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install "psycopg[binary]"
+      - name: Download GraphRAG sources from Google Drive
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          python3 scripts/download_me_d1_sources.py --output-dir corpus_input
+          python3 scripts/download_me_full_db.py --output me_graphrag.db
+      - name: Build slim backend database
+        run: python3 scripts/build_me_d1.py --corpus-dir corpus_input --output-db slim.db
+      - name: Import backend and embeddings into Neon
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python3 scripts/import_neon.py --slim-db slim.db --full-db me_graphrag.db

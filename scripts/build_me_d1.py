@@ -412,6 +412,13 @@ def load_from_source_db(source_db: Path) -> dict[str, list[tuple]]:
                 f"https://literature-on-middle-east-studies.pages.dev/#tag-{row['id']}",
             ))
 
+        equiv = [tuple(row) for row in conn.execute(
+            "SELECT group_id, term_raw, term_norm FROM equiv_groups"
+        )] if "equiv_groups" in {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")
+        } else []
+
         return {
             "papers": papers,
             "slices": slices,
