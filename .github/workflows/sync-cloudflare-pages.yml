@@ -77,12 +77,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           deploy_me() {
-            if [ -f cloudflare/me/wrangler.generated.toml ]; then
-              wrangler pages deploy \
-                --config cloudflare/me/wrangler.generated.toml \
+            if [ -f cloudflare/me/wrangler.toml ]; then
+              (cd cloudflare/me && wrangler pages deploy \
                 --project-name=literature-on-middle-east-studies \
                 --branch=main \
-                --commit-dirty=true
+                --commit-dirty=true)
             else
               wrangler pages deploy dist/middle_east \
                 --project-name=literature-on-middle-east-studies \

@@ -1,5 +1,5 @@
 dist/
 .sync_state/
-cloudflare/me/wrangler.generated.toml
+cloudflare/me/wrangler.toml
 __pycache__/
 *.pyc
