@@ -257,11 +257,14 @@ async function retrieve(env, query, topK) {
   const terms = extractQueryTerms(query);
   const candidateLimit = Math.max(topK * 6, 40);
 
-  // 1) Full-text/keyword recall with the user's own terms.
-  const initialRows = await ftsSearch(env, terms, candidateLimit);
-
-  // 2) Alias/equivalent-term expansion, then a second full-text recall.
-  const { expandedTerms, matchedEntities } = await expandTerms(env, terms);
+  // Independent recalls run in parallel: keyword FTS, alias expansion, and
+  // semantic vector search (Workers AI embedding + Pinecone).
+  const [initialRows, expansion, vectorHits] = await Promise.all([
+    ftsSearch(env, terms, candidateLimit),
+    expandTerms(env, terms),
+    vectorSearch(env, query, candidateLimit).catch(() => []),
+  ]);
+  const { expandedTerms, matchedEntities } = expansion;
   const expandedRows = expandedTerms.length > terms.length
     ? await ftsSearch(env, expandedTerms, candidateLimit)
     : [];
@@ -281,7 +284,6 @@ async function retrieve(env, query, topK) {
   // an exact pgvector cosine scan; without env.AI this is keyword-only.
   let vectorUsed = false;
   try {
-    const vectorHits = await vectorSearch(env, query, candidateLimit);
     const missing = vectorHits.filter((hit) => !bySlice.has(hit.slice_idx));
     if (missing.length) {
       const ids = missing.map((hit) => hit.slice_idx);
@@ -436,15 +438,17 @@ async function retrieve(env, query, topK) {
   const communityTerms = unique([...matchedEntities, ...terms])
     .filter((term) => term.length >= 2 && term.length <= 12)
     .slice(0, 6);
-  for (const term of communityTerms) {
+  const communityRows = await Promise.all(communityTerms.map((term) => {
     const like = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-    const rows = await neonQuery(env, `
+    return neonQuery(env, `
       SELECT id, name, full_chain, doc_count, slice_count, summary_zh, url
       FROM communities
       WHERE name LIKE $1 ESCAPE '\' OR top_entities_json LIKE $1 ESCAPE '\' OR summary_zh LIKE $1 ESCAPE '\'
       ORDER BY doc_count DESC
       LIMIT 3
     `, [like]);
+  }));
+  for (const rows of communityRows) {
     for (const row of rows) {
       if (seenCommunities.has(row.id)) continue;
       seenCommunities.add(row.id);
