@@ -1,29 +1,25 @@
 #!/usr/bin/env python3
-"""Import the Middle East GraphRAG backend + embeddings into Neon Postgres.
+"""Import the Middle East GraphRAG backend data into Neon Postgres.
 
 Sources (both read-only):
   --slim-db  slim SQLite built by build_me_d1.py (papers/slices/relations/
              communities/equiv_groups/meta)
-  --full-db  full me_graphrag.db (embeddings table, bge-m3 1024-dim float32)
 
 Target: Neon Postgres via DATABASE_URL env var (direct, non-pooled endpoint
 preferred for COPY). Requires: pip install "psycopg[binary]"
 
-Vector search is exact (no ANN index): 79,562 x 1024 float32 = ~326 MB,
-seq-scan dot products are fast enough at showroom traffic and keep the
-database well under the 1 GB free-tier limit.
+Vectors live in Pinecone only; Neon holds backend data (papers, slices,
+relations, communities, equiv_groups) and full-text search.
 """
 import argparse
 import json
 import os
 import re
 import sqlite3
-import struct
 import sys
 from pathlib import Path
 
 SCHEMA = """
-CREATE EXTENSION IF NOT EXISTS vector;
 DROP TABLE IF EXISTS embeddings, relations, slices, papers, communities, equiv_groups, meta CASCADE;
 CREATE TABLE meta(key text PRIMARY KEY, value text);
 CREATE TABLE papers(
@@ -44,7 +40,6 @@ CREATE TABLE communities(
   doc_count int, slice_count int, summary_zh text,
   top_entities_json text, top_relations_json text, url text);
 CREATE TABLE equiv_groups(group_id int, term_raw text, term_norm text);
-CREATE TABLE embeddings(slice_idx int PRIMARY KEY, vec vector(1024) NOT NULL);
 """
 
 INDEXES = """
@@ -102,18 +97,16 @@ def rows(conn, query):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--slim-db", required=True)
-    ap.add_argument("--full-db", required=True)
+    ap.add_argument("--full-db", required=False, help="ignored; kept for workflow compatibility")
     ap.add_argument("--dry-run", action="store_true",
                     help="Count and size everything without connecting to Neon")
     args = ap.parse_args()
 
     slim = sqlite3.connect(f"file:{args.slim_db}?mode=ro", uri=True)
-    full = sqlite3.connect(f"file:{args.full_db}?mode=ro", uri=True)
 
     slice_idx_by_id = {sid: idx for idx, sid in
                        rows(slim, "SELECT slice_idx, slice_id FROM slices")}
-    emb_count = full.execute("SELECT count(*) FROM embeddings").fetchone()[0]
-    print(f"slices={len(slice_idx_by_id)} embeddings={emb_count}")
+    print(f"slices={len(slice_idx_by_id)}")
     for table in ("papers", "relations", "communities", "equiv_groups"):
         print(table, slim.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
     if args.dry_run:
@@ -121,9 +114,6 @@ def main():
         sample = slim.execute(
             "SELECT title_zh, summary_zh, tags_json FROM slices LIMIT 1").fetchone()
         print("sample tsvector:", tsvector_literal(*sample)[:200])
-        blob = full.execute("SELECT vec_blob FROM embeddings LIMIT 1").fetchone()[0]
-        vec = struct.unpack("<1024f", blob)
-        print("sample vec[:3]:", vec[:3], "dim ok:", len(blob) == 4096)
         return 0
 
     dsn = os.environ.get("DATABASE_URL")
@@ -167,18 +157,10 @@ def main():
             copy("equiv_groups", "group_id,term_raw,term_norm",
                  rows(slim, "SELECT group_id,term_raw,term_norm FROM equiv_groups"))
 
-            def emb_rows():
-                for slice_id, blob in rows(full, "SELECT slice_id, vec_blob FROM embeddings"):
-                    idx = slice_idx_by_id.get(slice_id)
-                    if idx is None:
-                        continue
-                    vec = struct.unpack("<1024f", blob)
-                    yield idx, "[" + ",".join(f"{v:.7g}" for v in vec) + "]"
-            copy("embeddings", "slice_idx,vec", emb_rows())
 
         pg.execute(INDEXES)
         for table in ("papers", "slices", "relations", "communities",
-                      "equiv_groups", "embeddings"):
+                      "equiv_groups"):
             n = pg.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             print(f"verify {table}: {n}")
         size = pg.execute(
