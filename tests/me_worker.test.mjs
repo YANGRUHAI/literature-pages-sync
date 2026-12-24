@@ -203,7 +203,7 @@ test("vector recall path embeds question and scans Neon embeddings", async () =>
     );
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.equal(data.mode, "neon_hybrid_graph");
+    assert.equal(data.mode, "pinecone_neon_graph");
     assert.equal(data.vector_index_active, true);
     // The vector-only slice was merged into the results.
     assert.ok(data.slices.some((slice) => slice.slice_id === "doc2_s01"));
