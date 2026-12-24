@@ -219,12 +219,12 @@ test("vector recall path embeds question and scans Neon embeddings", async () =>
   }
 });
 
-test("Nous LLM is preferred when LLM_API_KEY secret is configured", async () => {
+test("Nous LLM is used only when LLM_PROVIDER=nous", async () => {
   const neon = mockFetch();
   try {
     const response = await handleQuery(
       new Request("https://example.com/api/query?q=" + encodeURIComponent("水资源短缺") + "&llm=1"),
-      { DATABASE_URL, LLM_API_KEY: "test-secret" },
+      { DATABASE_URL, LLM_PROVIDER: "nous", LLM_API_KEY: "test-secret" },
     );
     const data = await response.json();
     assert.equal(data.answer_mode, "nous_llm");
