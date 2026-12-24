@@ -1,6 +1,6 @@
-# Literature Knowledge Graph — Auto-Sync to Cloudflare Pages
+# Literature Knowledge Graph — Cloudflare Pages 双站与中东研究 AI 问答
 
-定时将 Google Drive 中的两套只读文献互动知识网增量同步并部署为两个独立的 [Cloudflare Pages](https://developers.cloudflare.com/pages/platform/limits/) 静态网站：
+两套只读文献互动知识网部署在 [Cloudflare Pages](https://developers.cloudflare.com/pages/platform/limits/)，源文件保存在 Google Drive，由 GitHub Actions **手动触发**同步部署（无定时任务）：
 
 | 网站名称 | Cloudflare Pages 项目名 | 默认访问网址 | Drive 源目录 ID |
 | :--- | :--- | :--- | :--- |
@@ -9,21 +9,15 @@
 
 ## 核心设计
 
-* **面向 10 万+ 文献规模**：通过 Google Drive API v3 分页接口（`pageSize=1000` + `nextPageToken`）读取分片，规避公开链接抓取的 50 文件上限；结合 `actions/cache` 与 `md5Checksum` 增量比对，已封存分片不重复下载、无更新时不触发部署。
-* **零 Git 仓库膨胀**：不将分片文件提交进 GitHub 仓库，由 GitHub Actions 临时拉取后直接通过 [Wrangler Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) 推送上线。
-* **全局只读**：部署产物仅包含 `index.html`、`shards_*/*.js`、`shard_manifest.json` 与 `_headers`，自动跳过 `.json.gz` 主库与 `.py` 构建脚本。
+* **零 Git 仓库膨胀**：分片文件不提交进 GitHub 仓库，由 GitHub Actions 从 Drive 临时拉取后通过 [Wrangler Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) 推送上线；结合 `actions/cache` 与 `md5Checksum` 增量比对，无更新时不重复部署。
+* **全局只读**：部署产物仅包含 `index.html`、`shards_*/*.js` 与 `_headers`（中东站另含 Pages Function），自动跳过 `.json.gz` 语料与 `.py` 构建脚本。
+* **Drive 母本保留**：Google Drive 中的语料分片（`corpus_data_part*.json.gz`）、完整数据库 `me_graphrag.db` 与网站源文件是母本，长期保留不删除；Neon / Pinecone 中只是可重建的服务副本，任何一处损坏都可由导入 workflow 从母本重建。
 
-## 所需 GitHub Secrets（Settings → Secrets and variables → Actions）
+## 部署（手动触发）
 
-1. `GOOGLE_SERVICE_ACCOUNT_JSON`：Google Cloud 只读 Service Account 的 JSON 密钥全文（支持原文或 Base64）。
-2. `CLOUDFLARE_API_TOKEN`：具有 `Account → Cloudflare Pages → Edit` 权限的 Cloudflare API Token。
-3. `CLOUDFLARE_ACCOUNT_ID`：Cloudflare 控制台右侧栏显示的 Account ID。
+在仓库 **Actions** 页面运行 **Sync Google Drive Literature Sites to Cloudflare Pages**（`sync-cloudflare-pages.yml`），勾选 `force_deploy` 可强制重新部署两站。同步脚本生成 `cloudflare/me/wrangler.generated.toml`（不提交），把 Workers AI 绑定与普通变量随中东站 Pages Function 一起部署。
 
-## 定时频率
-
-默认按 `15 */3 * * *`（每 3 小时第 15 分钟 UTC）自动运行，紧跟每 3 小时 `:45` / `:55` 的网页构建任务；也可在仓库 **Actions** 页面点击 **Run workflow** 手动触发（勾选 `force_deploy` 可强制重新部署）。
-
-## 中东研究 `/api/query`（Pages Function + D1）
+## 中东研究 `/api/query`（Pages Function + Neon + Pinecone）
 
 中东研究站的 AI 提问框调用同站 Pages Function，不另建独立 Worker：
 
@@ -32,89 +26,89 @@ GET /api/query?q=水资源短缺如何影响中东政局稳定？&llm=1
 ```
 
 返回 JSON 包含 `answer`、`slices`、`graph_edges`、`communities` 与
-`conflict_perspectives`。每条 slice 含直接存储的 `node_id`、
+`conflict_perspectives`。每条 slice 含 `node_id`、
 `deep_link=https://literature-on-middle-east-studies.pages.dev/#tag-<node_id>`，
 以及 `paper.short_label/title_zh/authors/year/journal/doi/drive_url`。
 旧模板的 POST 格式也兼容。`GET /api/health` 可检查绑定状态。
+回答中的 `[编号]` 引用编码在页面上可点击，跳转到对应段落卡片；
+回答不附参考文献列表。
 
-检索全部在服务端完成：FTS5/关键词召回 → 别名与等价词扩展后二次召回 →
-关系表 1~2 跳扩圈 → 返回 top 8 段落。D1 只保存调用得到的表和列：
-`papers`、`slices`、预分词 `slices_fts`、`relations`、`communities`、
-`equiv_groups` 与 `meta`；不保存 1024 维向量，也不保存主题树整表。
+### 检索架构（三块分工，均为免费层）
+
+| 组件 | 职责 |
+| :--- | :--- |
+| Cloudflare Pages + Pages Function | 前端静态站与 `/api/query` 后端逻辑 |
+| Neon Postgres | 后端数据：`papers`、`slices`（含中文摘要与全文检索列）、`relations`、`communities`、`equiv_groups` |
+| Pinecone | 向量检索：79,562 条段落向量（bge-m3，1024 维，cosine），索引 `me-slices`，metadata 仅 `slice_idx` |
+| Workers AI | 问题向量化（`@cf/baai/bge-m3`，与母本向量同源）+ 回答生成主力 |
+| Nous（备用） | 回答生成备用通道，见下 |
+
+检索流程：问题经 Workers AI 向量化 → Pinecone 向量召回 + Neon 全文检索
+（别名/等价词扩展）混合召回 → 关系表 1~2 跳扩圈 → 返回 top 8 段落卡片。
+向量只存 Pinecone，Neon 不保留向量副本；Pinecone 未配置时自动退回
+Neon 全文 + 图谱检索（`mode: neon_fts_alias_graph`），网站仍可问答。
 
 ### 综合回答模型
 
-默认调用 Nous 的 OpenAI 兼容端点：
+回答以检索到的文献证据为主，模型只起连贯与润色作用，温度 0.2，
+关键判断句末标注 `[编号]` 引用：
 
-- `LLM_BASE_URL=https://inference-api.nousresearch.com/v1`
-- `LLM_MODEL=upstage/solar-mini-4-5:free`
+* **主力：Workers AI** `@cf/meta/llama-3.1-8b-instruct-fp8-fast`
+  （可用变量 `ME_WORKERS_AI_MODEL` 更换）。免费额度 10,000 Neurons/天，
+  向量化消耗可忽略，8B 生成约可支撑每天两百余次提问。
+* **备用：Nous** OpenAI 兼容端点
+  （`LLM_BASE_URL=https://inference-api.nousresearch.com/v1`，
+  `LLM_MODEL=upstage/solar-mini-4-5:free`）。Workers AI 失败时自动切换；
+  在 Pages 变量中设置 `LLM_PROVIDER=nous` 可改为 Nous 优先。
+  注意：该免费模型为限时推广，**2027-01-06 到期**，到期后需改用付费
+  模型名或继续以 Workers AI 为主力。
+* 两者都不可用时退回带引用的抽取式回答，不白屏。
 
-`LLM_API_KEY` 必须放在 Cloudflare Pages 的 **Secret** 中，不要提交到仓库，
-也不要放进 GitHub Actions 变量。可用 Wrangler 设置：
+## 数据导入（手动触发）
 
-```bash
-npx wrangler pages secret put LLM_API_KEY \
-  --project-name=literature-on-middle-east-studies
-```
+母本更新后，在 Actions 页面依次手动运行：
 
-Nous 不可用时依次退回 Workers AI 与带引用的抽取式回答。
+1. **Import Middle East GraphRAG into Neon**（`import-neon.yml`）：
+   从 Drive 下载语料与完整数据库，构建精简后端库，导入 Neon。
+2. **Import Middle East embeddings into Pinecone**（`import-pinecone.yml`）：
+   同上下载后把 79,562 条向量 upsert 进 Pinecone 索引 `me-slices`
+   （不存在时自动创建），日志打印 index host 与向量总数。
 
-### D1 分批导入（免费版）
+导入完成后如 index host 变化，更新变量 `ME_PINECONE_INDEX_HOST` 并重新
+运行 sync 部署。日常仅改前端时只需运行 sync，无需重新导入。
 
-本机完整数据库约 940 MB，不能整库灌入 D1。精简后约 214 MB，但仍包含
-79,562 个段落、124,348 条关系及 FTS5/二级索引写入。D1 Free 每天只有
-100,000 行写入额度，因此初次导入必须分批。
+> 注：`scripts/build_me_d1.py` 与 `scripts/download_me_d1_sources.py`
+> 名字中的 D1 为历史遗留，现为 Neon / Pinecone 导入共用的精简库构建与
+> 语料下载脚本，勿删。
 
-仓库的 **Import Middle East GraphRAG into Cloudflare D1** 工作流会：
+## 所需 Secrets 与 Variables（只列名字，值不进仓库）
 
-1. 从 Google Drive 下载语料、HTML、补抽关系与润色社区；
-2. 生成 6 个可断点续传的 SQL chunk，每块预计不超过 90,000 行写入；
-3. 每次运行只导入下一块，并把进度写回 D1 `meta` 表。
+### GitHub Actions Secrets（Settings → Secrets and variables → Actions）
 
-手动运行一次导入第一块。之后把 GitHub Actions 变量
-`ME_D1_IMPORT_ENABLED` 设为 `true`，工作流会在每天 00:10 UTC 自动导入
-下一块，全部完成后自动停止。Workers Paid 可在手动运行时把
-`max_chunks` 调大，一次导入多块。
+| 名字 | 用途 |
+| :--- | :--- |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | Google Cloud 只读 Service Account JSON（原文或 Base64） |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API Token（Pages Edit 权限） |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare Account ID |
+| `NEON_DATABASE_URL` | Neon Postgres 直连连接串（导入用） |
+| `PINECONE_API_KEY` | Pinecone API Key（导入用） |
 
-本地生成 chunk：
+### GitHub Actions Variables
 
-```bash
-python3 scripts/build_me_d1.py \
-  --corpus-dir /path/to/corpus_input \
-  --chunk-dir d1_chunks \
-  --chunk-write-budget 90000
-```
+| 名字 | 用途 |
+| :--- | :--- |
+| `ME_NEON_ENABLED` | `true` 时 sync 生成 Neon 版 Function 配置 |
+| `ME_PINECONE_INDEX_HOST` | Pinecone 索引 host，sync 注入为 `PINECONE_INDEX_HOST` |
+| `ME_WORKERS_AI_MODEL` | 可选，覆盖 Workers AI 生成模型 |
+| `ME_LLM_BASE_URL` / `ME_LLM_MODEL` | 可选，覆盖 Nous 端点与模型 |
 
-也可以从本机数据库生成，但向量表不会进入 D1：
+### Cloudflare Pages Secrets（项目 `literature-on-middle-east-studies`，Production）
 
-```bash
-python3 scripts/build_me_d1.py \
-  --source-db /path/to/me_graphrag.db \
-  --chunk-dir d1_chunks
-```
+| 名字 | 用途 |
+| :--- | :--- |
+| `DATABASE_URL` | Neon Postgres 连接串（Function 查询用） |
+| `PINECONE_API_KEY` | Pinecone API Key（Function 向量查询用） |
+| `LLM_API_KEY` | Nous API Key（备用生成用） |
 
-### Cloudflare / GitHub 配置
-
-1. 在 Cloudflare **Workers & Pages → D1 SQL database** 新建 `me-graphrag`。
-2. 给 GitHub Secret `CLOUDFLARE_API_TOKEN` 增加 **D1 Edit** 权限
-   （保留原有 Cloudflare Pages Edit）。
-3. 在 GitHub Actions Variables 添加 `ME_D1_DATABASE_ID`（D1 UUID）。
-   `ME_D1_DATABASE_NAME` 可选，默认 `me-graphrag`。
-4. 可选变量：`ME_LLM_BASE_URL`、`ME_LLM_MODEL`、`ME_WORKERS_AI_MODEL`。
-
-同步脚本会生成 `cloudflare/me/wrangler.generated.toml`（不提交），把
-`DB`、`AI` 绑定和普通变量随同站 Pages Function 一起部署。未设置
-`ME_D1_DATABASE_ID` 时静态站仍可部署，但 `/api/query` 不可用。
-
-### 可选 Vectorize 语义检索
-
-代码支持可选 `VECTORIZE` 绑定，查询向量由 Workers AI
-`@cf/baai/bge-m3` 生成，点积由 Vectorize 完成，Function 不扫描向量。
-但 79,562 × 1024 = 81,471,488 个存储维度，远超 Vectorize Free 的
-500 万存储维度与每月 3,000 万查询维度；启用前必须确认 Workers Paid
-及按查询维度计费的成本。第一版默认不启用，先用 FTS5 + 别名扩展 +
-关系扩圈。
-
-如决定启用，先用 `scripts/export_me_vectorize.py` 从本机数据库导出
-NDJSON，创建 1024 维 cosine 索引并分批 upsert，再设置 GitHub Actions
-变量 `ME_VECTORIZE_INDEX` 为索引名并重新部署。
+密钥只存放在 GitHub / Cloudflare 的 Secret 中，不要提交到仓库，
+也不要经聊天传递；新增或轮换时由账号持有人亲自粘贴。
