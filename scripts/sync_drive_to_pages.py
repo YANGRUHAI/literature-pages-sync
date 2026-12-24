@@ -152,10 +152,11 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
     """Generate the Pages Function binding configuration for Middle East.
 
     The Function source lives in cloudflare/me/functions and is deployed with
-    the same Pages project; no independent Worker is created. The D1 database
-    itself is imported separately in daily chunks. ME_D1_DATABASE_ID is a
-    GitHub Actions variable (not a secret). Without it, the static site still
-    deploys without the Function bindings.
+    the same Pages project; no independent Worker is created. The backend
+    (graph, summaries, embeddings) lives in Neon Postgres; the Function
+    reaches it over SQL-over-HTTP using the DATABASE_URL Pages Secret.
+    ME_NEON_ENABLED is a GitHub Actions variable (not a secret). Without it,
+    the static site still deploys without the Function bindings.
     """
     changed = False
     digest = hashlib.sha256()
@@ -170,8 +171,7 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
         digest.update(str(source).encode("utf-8"))
         digest.update(source.read_bytes())
 
-    database_id = os.environ.get("ME_D1_DATABASE_ID", "").strip()
-    database_name = os.environ.get("ME_D1_DATABASE_NAME", "me-graphrag").strip() or "me-graphrag"
+    neon_enabled = os.environ.get("ME_NEON_ENABLED", "").strip().lower() == "true"
     workers_ai_model = os.environ.get(
         "ME_WORKERS_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
     ).strip()
@@ -179,15 +179,13 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
         "ME_LLM_BASE_URL", "https://inference-api.nousresearch.com/v1"
     ).strip()
     llm_model = os.environ.get("ME_LLM_MODEL", "upstage/solar-mini-4-5:free").strip()
-    vectorize_index = os.environ.get("ME_VECTORIZE_INDEX", "").strip()
     digest.update(
         "\0".join([
-            database_id, database_name, workers_ai_model,
-            llm_base_url, llm_model, vectorize_index,
+            str(neon_enabled), workers_ai_model, llm_base_url, llm_model,
         ]).encode("utf-8")
     )
 
-    if database_id:
+    if neon_enabled:
         config = (
             'name = "literature-on-middle-east-studies"\n'
             'pages_build_output_dir = "../../dist/middle_east"\n'
@@ -197,18 +195,8 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
             f'LLM_BASE_URL = {json.dumps(llm_base_url)}\n'
             f'LLM_MODEL = {json.dumps(llm_model)}\n\n'
             '[ai]\n'
-            'binding = "AI"\n\n'
-            '[[d1_databases]]\n'
-            'binding = "DB"\n'
-            f'database_name = {json.dumps(database_name)}\n'
-            f'database_id = {json.dumps(database_id)}\n'
+            'binding = "AI"\n'
         )
-        if vectorize_index:
-            config += (
-                '\n[[vectorize]]\n'
-                'binding = "VECTORIZE"\n'
-                f'index_name = {json.dumps(vectorize_index)}\n'
-            )
         if (
             not ME_WRANGLER_GENERATED.exists()
             or ME_WRANGLER_GENERATED.read_text(encoding="utf-8") != config
@@ -217,8 +205,8 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
             changed = True
     else:
         print(
-            "  [WARN] ME_D1_DATABASE_ID is not set; deploying without the "
-            "Pages Function D1/AI bindings. /api/query will not be available "
+            "  [WARN] ME_NEON_ENABLED is not true; deploying without the "
+            "Pages Function bindings. /api/query will not be available "
             "until it is configured."
         )
         if ME_WRANGLER_GENERATED.exists():
