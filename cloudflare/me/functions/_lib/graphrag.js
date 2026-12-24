@@ -566,6 +566,7 @@ async function synthesizeAnswer(env, query, retrieval) {
   // Primary: Nous OpenAI-compatible endpoint. LLM_API_KEY must be a Pages
   // Secret; base URL/model are ordinary Pages variables.
   if (env.LLM_API_KEY) {
+   try {
     const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -587,6 +588,9 @@ async function synthesizeAnswer(env, query, retrieval) {
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content || "";
     if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "nous_llm" };
+   } catch (error) {
+    env.__llmError = String(error?.message || error).slice(0, 200);
+   }
   }
 
   // Fallback: Workers AI, then an extractive cited answer.
@@ -675,6 +679,7 @@ export async function handleQuery(request, env) {
     query_terms: retrieval.terms.slice(0, 12),
     mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
+    llm_error: env.__llmError || null,
   });
 }
 
