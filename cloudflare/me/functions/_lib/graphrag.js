@@ -1,4 +1,8 @@
 // Middle East Studies GraphRAG API for a same-site Cloudflare Pages Function.
+// Backend data (papers/slices/relations/communities/equiv_groups/embeddings)
+// lives in Neon Postgres; queries go through Neon's SQL-over-HTTP endpoint
+// using the DATABASE_URL Pages Secret. Vector recall is an exact pgvector
+// cosine scan (no ANN index); the question embedding comes from Workers AI.
 // Frontend contract: GET /api/query?q=...&llm=1 -> { answer, slices, ... }
 // Legacy template contract: POST /api/query { query, llm } -> same JSON shape.
 
@@ -45,8 +49,40 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function placeholders(values) {
-  return values.map(() => "?").join(",");
+// Neon SQL-over-HTTP endpoint: replace the first host label of the
+// connection string (ep-<endpoint>[-pooler]) with "api", e.g.
+// ep-foo.ap-southeast-1.aws.neon.tech -> api.ap-southeast-1.aws.neon.tech.
+function neonSqlEndpoint(databaseUrl) {
+  const labels = new URL(databaseUrl).hostname.split(".");
+  labels[0] = "api";
+  return `https://${labels.join(".")}/sql`;
+}
+
+async function neonQuery(env, sql, params = []) {
+  const response = await fetch(neonSqlEndpoint(env.DATABASE_URL), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Neon-Connection-String": env.DATABASE_URL,
+    },
+    body: JSON.stringify({ query: sql, params }),
+  });
+  if (!response.ok) throw new Error(`Neon query failed: ${response.status}`);
+  const payload = await response.json();
+  return payload.rows || [];
+}
+
+// Serialize a JS array as a Postgres array literal for ANY($n::text[])
+// parameters; the SQL-over-HTTP API passes params as text.
+function pgTextArray(values) {
+  const escaped = values.map(
+    (value) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`,
+  );
+  return `{${escaped.join(",")}}`;
+}
+
+function pgIntArray(values) {
+  return `{${values.map((value) => Math.trunc(Number(value))).join(",")}}`;
 }
 
 function unique(values) {
@@ -100,23 +136,27 @@ function tokenizeForFts(text) {
   return unique(tokens);
 }
 
-async function expandTerms(db, terms) {
+async function expandTerms(env, terms) {
   const candidates = unique(terms.flatMap((term) => [term, ...tokenizeForFts(term)]))
     .filter((term) => term.length >= 2)
     .slice(0, 32);
   if (!candidates.length) return { expandedTerms: terms, matchedEntities: [] };
   try {
-    const groups = await db.prepare(
-      `SELECT DISTINCT group_id FROM equiv_groups WHERE term_norm IN (${placeholders(candidates)}) LIMIT 6`,
-    ).bind(...candidates.map((term) => term.toLowerCase())).all();
-    const groupIds = (groups.results || []).map((row) => row.group_id);
+    const groups = await neonQuery(
+      env,
+      "SELECT DISTINCT group_id FROM equiv_groups WHERE term_norm = ANY($1::text[]) LIMIT 6",
+      [pgTextArray(candidates.map((term) => term.toLowerCase()))],
+    );
+    const groupIds = groups.map((row) => row.group_id);
     if (!groupIds.length) return { expandedTerms: terms, matchedEntities: [] };
-    const aliases = await db.prepare(
-      `SELECT term_raw FROM equiv_groups WHERE group_id IN (${placeholders(groupIds)}) LIMIT 40`,
-    ).bind(...groupIds).all();
+    const aliases = await neonQuery(
+      env,
+      "SELECT term_raw FROM equiv_groups WHERE group_id = ANY($1::int[]) LIMIT 40",
+      [pgIntArray(groupIds)],
+    );
     const expanded = [...terms];
     const matched = [];
-    for (const row of aliases.results || []) {
+    for (const row of aliases) {
       const raw = String(row.term_raw || "").trim();
       if (raw) matched.push(raw);
       expanded.push(...tokenizeForFts(raw).filter((term) => term.length <= 8));
@@ -144,58 +184,64 @@ function parseTags(raw) {
   }
 }
 
-async function ftsSearch(db, terms, candidateLimit) {
+async function ftsSearch(env, terms, candidateLimit) {
   const ftsTerms = unique(terms.flatMap((term) => tokenizeForFts(term)))
     .filter((term) => term.length >= 2 && !STOP_BIGRAMS.has(term))
     .slice(0, 32);
   if (!ftsTerms.length) return [];
-  const matchExpr = ftsTerms.map((term) => `"${term.replace(/"/g, "")}"`).join(" OR ");
-  const result = await db.prepare(`
+  // search_tsv holds Chinese-bigram/Latin lexemes weighted title=A, tags=B,
+  // summary=C; quote each token as a tsquery lexeme and OR them together.
+  const tsquery = ftsTerms
+    .map((term) => `'${term.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`)
+    .join(" | ");
+  // ts_rank_cd is roughly 0..1 where FTS5 bm25 was ~0..15 (negated, lower =
+  // better); scale by 10 and negate so downstream scoring keeps its meaning.
+  return neonQuery(env, `
     SELECT
       s.slice_idx, s.slice_id, s.doc_id, s.p_idx, s.page_range, s.title_zh,
       s.summary_zh, s.tags_json, s.node_id,
       p.short_label, p.title_zh AS paper_title_zh, p.authors, p.year,
       p.journal, p.doi, p.drive_url,
-      bm25(slices_fts, 5.0, 1.0, 4.0) AS bm25_score
-    FROM slices_fts
-    JOIN slices s ON s.slice_idx = slices_fts.rowid - 1
+      -10 * ts_rank_cd(s.search_tsv, to_tsquery('simple', $1)) AS bm25_score
+    FROM slices s
     JOIN papers p ON p.p_idx = s.p_idx
-    WHERE slices_fts MATCH ?
+    WHERE s.search_tsv @@ to_tsquery('simple', $1)
     ORDER BY bm25_score
-    LIMIT ?
-  `).bind(matchExpr, candidateLimit).all();
-  return result.results || [];
+    LIMIT $2
+  `, [tsquery, candidateLimit]);
 }
 
 async function vectorSearch(env, query, candidateLimit) {
-  if (!env?.VECTORIZE || !env?.AI || typeof env.AI.run !== "function") return [];
+  if (!env?.AI || typeof env.AI.run !== "function") return [];
   const embedding = await env.AI.run(env.EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL, {
     text: [query],
   });
   const vector = embedding?.data?.[0] || embedding?.result?.data?.[0];
   if (!Array.isArray(vector) || !vector.length) return [];
-  const result = await env.VECTORIZE.query(vector, {
-    topK: Math.min(candidateLimit, 50),
-    returnMetadata: "indexed",
-  });
-  return (result.matches || []).map((match) => ({
-    slice_idx: Number(match.metadata?.slice_idx ?? match.id),
-    vector_score: Number(match.score || 0),
+  // Exact cosine scan over all embeddings in Neon (no ANN index by design).
+  const rows = await neonQuery(env, `
+    SELECT slice_idx, 1 - (vec <=> $1::vector) AS vector_score
+    FROM embeddings
+    ORDER BY vec <=> $1::vector
+    LIMIT $2
+  `, [`[${vector.join(",")}]`, Math.min(candidateLimit, 50)]);
+  return rows.map((row) => ({
+    slice_idx: Number(row.slice_idx),
+    vector_score: Number(row.vector_score || 0),
   })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
 }
 
 async function retrieve(env, query, topK) {
-  const db = env.DB;
   const terms = extractQueryTerms(query);
   const candidateLimit = Math.max(topK * 6, 40);
 
-  // 1) FTS5/keyword recall with the user's own terms.
-  const initialRows = await ftsSearch(db, terms, candidateLimit);
+  // 1) Full-text/keyword recall with the user's own terms.
+  const initialRows = await ftsSearch(env, terms, candidateLimit);
 
-  // 2) Alias/equivalent-term expansion, then a second FTS5 recall.
-  const { expandedTerms, matchedEntities } = await expandTerms(db, terms);
+  // 2) Alias/equivalent-term expansion, then a second full-text recall.
+  const { expandedTerms, matchedEntities } = await expandTerms(env, terms);
   const expandedRows = expandedTerms.length > terms.length
-    ? await ftsSearch(db, expandedTerms, candidateLimit)
+    ? await ftsSearch(env, expandedTerms, candidateLimit)
     : [];
 
   const bySlice = new Map();
@@ -209,15 +255,15 @@ async function retrieve(env, query, topK) {
   initialRows.forEach((row) => addCandidate(row, 2));
   expandedRows.forEach((row) => addCandidate(row, 0));
 
-  // Optional semantic recall. Vectorize does the dot products; the Function
-  // never scans embeddings itself.
+  // Optional semantic recall: Workers AI embeds the question and Neon does
+  // an exact pgvector cosine scan; without env.AI this is keyword-only.
   let vectorUsed = false;
   try {
     const vectorHits = await vectorSearch(env, query, candidateLimit);
     const missing = vectorHits.filter((hit) => !bySlice.has(hit.slice_idx));
     if (missing.length) {
       const ids = missing.map((hit) => hit.slice_idx);
-      const rows = await db.prepare(`
+      const rows = await neonQuery(env, `
         SELECT
           s.slice_idx, s.slice_id, s.doc_id, s.p_idx, s.page_range, s.title_zh,
           s.summary_zh, s.tags_json, s.node_id,
@@ -225,10 +271,10 @@ async function retrieve(env, query, topK) {
           p.journal, p.doi, p.drive_url, 0 AS bm25_score
         FROM slices s
         JOIN papers p ON p.p_idx = s.p_idx
-        WHERE s.slice_idx IN (${placeholders(ids)})
-      `).bind(...ids).all();
+        WHERE s.slice_idx = ANY($1::int[])
+      `, [pgIntArray(ids)]);
       const scoreById = new Map(missing.map((hit) => [hit.slice_idx, hit.vector_score]));
-      for (const row of rows.results || []) {
+      for (const row of rows) {
         bySlice.set(row.slice_idx, {
           row,
           bm25Score: 8 + (scoreById.get(row.slice_idx) || 0) * 10,
@@ -321,30 +367,29 @@ async function retrieve(env, query, topK) {
   if (slices.length) {
     // 3a) First hop: relations attached to the recalled slices.
     const sliceIndexes = slices.map((slice) => slice.slice_idx);
-    const direct = await db.prepare(`
+    const direct = await neonQuery(env, `
       SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
              r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
       FROM relations r
       LEFT JOIN slices s ON s.slice_idx = r.slice_idx
-      WHERE r.slice_idx IN (${placeholders(sliceIndexes)})
+      WHERE r.slice_idx = ANY($1::int[])
       ORDER BY r.weight DESC
       LIMIT 40
-    `).bind(...sliceIndexes).all();
-    addEdges(direct.results);
+    `, [pgIntArray(sliceIndexes)]);
+    addEdges(direct);
 
     const relationQuery = async (concepts, limit) => {
       if (!concepts.length) return [];
-      const rows = await db.prepare(`
+      return neonQuery(env, `
         SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
                r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
         FROM relations r
         LEFT JOIN slices s ON s.slice_idx = r.slice_idx
-        WHERE r.src_norm IN (${placeholders(concepts)})
-           OR r.dst_norm IN (${placeholders(concepts)})
+        WHERE r.src_norm = ANY($1::text[])
+           OR r.dst_norm = ANY($1::text[])
         ORDER BY CASE WHEN r.layer = 'macro' THEN 0 ELSE 1 END, r.weight DESC
-        LIMIT ?
-      `).bind(...concepts, ...concepts, limit).all();
-      return rows.results || [];
+        LIMIT $2
+      `, [pgTextArray(concepts), limit]);
     };
 
     // 3b) Second hop: expand through concepts reached in the first hop,
@@ -370,15 +415,15 @@ async function retrieve(env, query, topK) {
     .filter((term) => term.length >= 2 && term.length <= 12)
     .slice(0, 6);
   for (const term of communityTerms) {
-    const like = `%${term}%`;
-    const rows = await db.prepare(`
+    const like = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+    const rows = await neonQuery(env, `
       SELECT id, name, full_chain, doc_count, slice_count, summary_zh, url
       FROM communities
-      WHERE name LIKE ? OR top_entities_json LIKE ? OR summary_zh LIKE ?
+      WHERE name LIKE $1 ESCAPE '\' OR top_entities_json LIKE $1 ESCAPE '\' OR summary_zh LIKE $1 ESCAPE '\'
       ORDER BY doc_count DESC
       LIMIT 3
-    `).bind(like, like, like).all();
-    for (const row of rows.results || []) {
+    `, [like]);
+    for (const row of rows) {
       if (seenCommunities.has(row.id)) continue;
       seenCommunities.add(row.id);
       communities.push({
@@ -534,9 +579,9 @@ async function synthesizeAnswer(env, query, retrieval) {
 }
 
 export async function handleQuery(request, env) {
-  if (!env.DB || typeof env.DB.prepare !== "function") {
+  if (!env.DATABASE_URL) {
     return jsonResponse({
-      error: "D1 database binding DB is not configured.",
+      error: "DATABASE_URL secret (Neon Postgres connection string) is not configured.",
       answer: "",
       slices: [],
     }, 503);
@@ -597,19 +642,19 @@ export async function handleQuery(request, env) {
     conflict_perspectives: retrieval.conflicts,
     matched_canonical_entities: retrieval.matchedEntities,
     query_terms: retrieval.terms.slice(0, 12),
-    mode: retrieval.vectorUsed ? "d1_fts_vector_graph" : "d1_fts_alias_graph",
+    mode: retrieval.vectorUsed ? "neon_hybrid_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
   });
 }
 
 export function handleHealth(env) {
   return jsonResponse({
-    ok: Boolean(env.DB),
-    database_binding: Boolean(env.DB),
+    ok: Boolean(env.DATABASE_URL),
+    database_url_configured: Boolean(env.DATABASE_URL),
     workers_ai_binding: Boolean(env.AI),
-    vectorize_binding: Boolean(env.VECTORIZE),
+    embedding_model: env.EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL,
     llm_secret_configured: Boolean(env.LLM_API_KEY),
     llm_base_url: env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL,
     llm_model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
-  }, env.DB ? 200 : 503);
+  }, env.DATABASE_URL ? 200 : 503);
 }
