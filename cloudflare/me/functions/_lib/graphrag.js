@@ -560,56 +560,68 @@ function stripReferenceList(text) {
   return (cut >= 0 ? lines.slice(0, cut) : lines).join("\n").trim();
 }
 
-async function synthesizeAnswer(env, query, retrieval) {
-  const prompt = buildPrompt(query, retrieval);
-
-  // Primary: Workers AI (see below). The Nous OpenAI-compatible endpoint is
-  // opt-in via LLM_PROVIDER=nous; its free model was a time-limited promo.
-  if (env.LLM_PROVIDER === "nous" && env.LLM_API_KEY) {
-   try {
-    const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.LLM_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
-        messages: [
-          { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.2,
-        max_tokens: 1200,
-      }),
-    });
-    if (!response.ok) throw new Error(`LLM request failed: ${response.status}`);
-    const payload = await response.json();
-    const text = payload?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "nous_llm" };
-   } catch (error) {
-    env.__llmError = String(error?.message || error).slice(0, 200);
-   }
-  }
-
-  // Fallback: Workers AI, then an extractive cited answer.
-  if (env.AI && typeof env.AI.run === "function") {
-    const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
-    const result = await env.AI.run(model, {
+async function tryNous(env, prompt) {
+  const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.LLM_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
       messages: [
         { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
         { role: "user", content: prompt },
       ],
       temperature: 0.2,
       max_tokens: 1200,
-    });
-    const text = typeof result === "string"
-      ? result
-      : result?.response || result?.result?.response || result?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "workers_ai" };
+    }),
+  });
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 300);
+    throw new Error(`LLM request failed: ${response.status} ${detail}`);
   }
+  const payload = await response.json();
+  const text = payload?.choices?.[0]?.message?.content || "";
+  return String(text).trim() ? { answer: stripReferenceList(text), answerMode: "nous_llm" } : null;
+}
 
+async function tryWorkersAi(env, prompt) {
+  const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
+  const result = await env.AI.run(model, {
+    messages: [
+      { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+      { role: "user", content: prompt },
+    ],
+    temperature: 0.2,
+    max_tokens: 1200,
+  });
+  const text = typeof result === "string"
+    ? result
+    : result?.response || result?.result?.response || result?.choices?.[0]?.message?.content || "";
+  return String(text).trim() ? { answer: stripReferenceList(text), answerMode: "workers_ai" } : null;
+}
+
+async function synthesizeAnswer(env, query, retrieval) {
+  const prompt = buildPrompt(query, retrieval);
+  // Workers AI 8B is primary (evidence does the heavy lifting; the model only
+  // connects and polishes). Nous is the backup when its key is configured;
+  // LLM_PROVIDER=nous swaps the order.
+  const attempts = [];
+  const nous = env.LLM_API_KEY ? () => tryNous(env, prompt) : null;
+  const workers = env.AI && typeof env.AI.run === "function" ? () => tryWorkersAi(env, prompt) : null;
+  if (env.LLM_PROVIDER === "nous") attempts.push(nous, workers);
+  else attempts.push(workers, nous);
+  for (const attempt of attempts) {
+    if (!attempt) continue;
+    try {
+      const result = await attempt();
+      if (result) return result;
+    } catch (error) {
+      env.__llmError = String(error?.message || error).slice(0, 400);
+    }
+  }
   return { answer: extractiveAnswer(query, retrieval), answerMode: "extractive" };
 }
 
