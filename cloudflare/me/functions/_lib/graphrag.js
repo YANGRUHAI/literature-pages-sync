@@ -218,7 +218,29 @@ async function vectorSearch(env, query, candidateLimit) {
   });
   const vector = embedding?.data?.[0] || embedding?.result?.data?.[0];
   if (!Array.isArray(vector) || !vector.length) return [];
-  // Exact cosine scan over all embeddings in Neon (no ANN index by design).
+  // Primary: Pinecone serverless index (dedicated vector store).
+  if (env.PINECONE_API_KEY && env.PINECONE_INDEX_HOST) {
+    const response = await fetch(`https://${env.PINECONE_INDEX_HOST}/query`, {
+      method: "POST",
+      headers: {
+        "Api-Key": env.PINECONE_API_KEY,
+        "Content-Type": "application/json",
+        "X-Pinecone-API-Version": "2025-04",
+      },
+      body: JSON.stringify({
+        vector,
+        topK: Math.min(candidateLimit, 50),
+        includeMetadata: true,
+      }),
+    });
+    if (!response.ok) throw new Error(`Pinecone query failed: ${response.status}`);
+    const payload = await response.json();
+    return (payload.matches || []).map((match) => ({
+      slice_idx: Number(match.metadata?.slice_idx ?? match.id),
+      vector_score: Number(match.score || 0),
+    })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
+  }
+  // Fallback: exact cosine scan over embeddings in Neon.
   const rows = await neonQuery(env, `
     SELECT slice_idx, 1 - (vec <=> $1::vector) AS vector_score
     FROM embeddings
@@ -529,12 +551,22 @@ function buildPrompt(query, retrieval) {
   return lines.join("\n");
 }
 
+// The page shows slice cards separately; citation codes [n] in the answer
+// jump to those cards. Strip any trailing reference list the model adds.
+function stripReferenceList(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const cut = lines.findIndex((line) =>
+    /^\s*(#{1,4}\s*)?(\*\*)?(参考文献|参考资料|引用文献|文献列表|References)(\*\*)?\s*[:：]?\s*$/.test(line));
+  return (cut >= 0 ? lines.slice(0, cut) : lines).join("\n").trim();
+}
+
 async function synthesizeAnswer(env, query, retrieval) {
   const prompt = buildPrompt(query, retrieval);
 
   // Primary: Nous OpenAI-compatible endpoint. LLM_API_KEY must be a Pages
   // Secret; base URL/model are ordinary Pages variables.
   if (env.LLM_API_KEY) {
+   try {
     const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -555,7 +587,10 @@ async function synthesizeAnswer(env, query, retrieval) {
     if (!response.ok) throw new Error(`LLM request failed: ${response.status}`);
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "nous_llm" };
+    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "nous_llm" };
+   } catch (error) {
+    env.__llmError = String(error?.message || error).slice(0, 200);
+   }
   }
 
   // Fallback: Workers AI, then an extractive cited answer.
@@ -572,7 +607,7 @@ async function synthesizeAnswer(env, query, retrieval) {
     const text = typeof result === "string"
       ? result
       : result?.response || result?.result?.response || result?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "workers_ai" };
+    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "workers_ai" };
   }
 
   return { answer: extractiveAnswer(query, retrieval), answerMode: "extractive" };
@@ -642,8 +677,9 @@ export async function handleQuery(request, env) {
     conflict_perspectives: retrieval.conflicts,
     matched_canonical_entities: retrieval.matchedEntities,
     query_terms: retrieval.terms.slice(0, 12),
-    mode: retrieval.vectorUsed ? "neon_hybrid_graph" : "neon_fts_alias_graph",
+    mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
+    llm_error: env.__llmError || null,
   });
 }
 

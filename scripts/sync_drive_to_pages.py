@@ -179,9 +179,10 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
         "ME_LLM_BASE_URL", "https://inference-api.nousresearch.com/v1"
     ).strip()
     llm_model = os.environ.get("ME_LLM_MODEL", "upstage/solar-mini-4-5:free").strip()
+    pinecone_host = os.environ.get("ME_PINECONE_INDEX_HOST", "").strip()
     digest.update(
         "\0".join([
-            str(neon_enabled), workers_ai_model, llm_base_url, llm_model,
+            str(neon_enabled), workers_ai_model, llm_base_url, llm_model, pinecone_host,
         ]).encode("utf-8")
     )
 
@@ -193,7 +194,8 @@ def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
             '[vars]\n'
             f'WORKERS_AI_MODEL = {json.dumps(workers_ai_model)}\n'
             f'LLM_BASE_URL = {json.dumps(llm_base_url)}\n'
-            f'LLM_MODEL = {json.dumps(llm_model)}\n\n'
+            f'LLM_MODEL = {json.dumps(llm_model)}\n'
+            f'PINECONE_INDEX_HOST = {json.dumps(pinecone_host)}\n\n'
             '[ai]\n'
             'binding = "AI"\n'
         )
