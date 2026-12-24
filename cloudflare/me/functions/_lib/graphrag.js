@@ -218,7 +218,29 @@ async function vectorSearch(env, query, candidateLimit) {
   });
   const vector = embedding?.data?.[0] || embedding?.result?.data?.[0];
   if (!Array.isArray(vector) || !vector.length) return [];
-  // Exact cosine scan over all embeddings in Neon (no ANN index by design).
+  // Primary: Pinecone serverless index (dedicated vector store).
+  if (env.PINECONE_API_KEY && env.PINECONE_INDEX_HOST) {
+    const response = await fetch(`https://${env.PINECONE_INDEX_HOST}/query`, {
+      method: "POST",
+      headers: {
+        "Api-Key": env.PINECONE_API_KEY,
+        "Content-Type": "application/json",
+        "X-Pinecone-API-Version": "2025-04",
+      },
+      body: JSON.stringify({
+        vector,
+        topK: Math.min(candidateLimit, 50),
+        includeMetadata: true,
+      }),
+    });
+    if (!response.ok) throw new Error(`Pinecone query failed: ${response.status}`);
+    const payload = await response.json();
+    return (payload.matches || []).map((match) => ({
+      slice_idx: Number(match.metadata?.slice_idx ?? match.id),
+      vector_score: Number(match.score || 0),
+    })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
+  }
+  // Fallback: exact cosine scan over embeddings in Neon.
   const rows = await neonQuery(env, `
     SELECT slice_idx, 1 - (vec <=> $1::vector) AS vector_score
     FROM embeddings
@@ -642,7 +664,7 @@ export async function handleQuery(request, env) {
     conflict_perspectives: retrieval.conflicts,
     matched_canonical_entities: retrieval.matchedEntities,
     query_terms: retrieval.terms.slice(0, 12),
-    mode: retrieval.vectorUsed ? "neon_hybrid_graph" : "neon_fts_alias_graph",
+    mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
   });
 }
