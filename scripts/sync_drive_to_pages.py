@@ -93,6 +93,15 @@ def list_folder_files(service: Any, folder_id: str) -> list[dict[str, Any]]:
     return files
 
 
+def resolve_layer_folder_id(service: Any, topic_folder_id: str, layer_name: str) -> str:
+    """ID of the named layer subfolder (e.g. 01_网站源码) under a topic root,
+    falling back to the root itself before the Drive reorganization."""
+    for f in list_folder_files(service, topic_folder_id):
+        if f.get("mimeType") == "application/vnd.google-apps.folder" and f.get("name") == layer_name:
+            return f["id"]
+    return topic_folder_id
+
+
 def pick_latest_by_name(files: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Deduplicate by filename, keeping the newest modifiedTime."""
     latest: dict[str, dict[str, Any]] = {}
@@ -262,7 +271,8 @@ def sync_site(service: Any, site: dict[str, Any], prev_state: dict[str, str]) ->
     dist_dir.mkdir(parents=True, exist_ok=True)
     shards_dir.mkdir(parents=True, exist_ok=True)
 
-    topic_files = pick_latest_by_name(list_folder_files(service, site["topic_folder_id"]))
+    site_folder_id = resolve_layer_folder_id(service, site["topic_folder_id"], "01_网站源码")
+    topic_files = pick_latest_by_name(list_folder_files(service, site_folder_id))
     html_meta = topic_files.get(site["html_filename"])
     if not html_meta:
         raise RuntimeError(
