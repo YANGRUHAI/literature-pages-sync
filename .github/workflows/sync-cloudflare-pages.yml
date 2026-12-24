@@ -1,9 +1,6 @@
 name: Sync Google Drive Literature Sites to Cloudflare Pages
 
 on:
-  schedule:
-    # Runs every 3h at :25 UTC (10 mins after the :45/:55 PST web-builder tasks finish around :15 UTC)
-    - cron: '25 */3 * * *'
   workflow_dispatch:
     inputs:
       force_deploy:
