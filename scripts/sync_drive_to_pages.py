@@ -55,7 +55,7 @@ SITES = [
 
 STATE_FILE = Path(".sync_state/state.json")
 ME_API_SOURCE_DIR = Path("cloudflare/me")
-ME_WRANGLER_GENERATED = ME_API_SOURCE_DIR / "wrangler.generated.toml"
+ME_WRANGLER_GENERATED = ME_API_SOURCE_DIR / "wrangler.toml"
 
 
 def load_credentials() -> service_account.Credentials:
