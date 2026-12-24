@@ -11,6 +11,7 @@ from sync_drive_to_pages import (
     list_folder_files,
     load_credentials,
     pick_latest_by_name,
+    resolve_layer_folder_id,
 )
 
 TOPIC_FOLDER_ID = "1to2zAmb3zlPWHYNMvfFXzMm4vxv1Eh-k"
@@ -21,7 +22,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     service = build("drive", "v3", credentials=load_credentials(), cache_discovery=False)
-    files = pick_latest_by_name(list_folder_files(service, TOPIC_FOLDER_ID))
+    files = pick_latest_by_name(list_folder_files(
+        service, resolve_layer_folder_id(service, TOPIC_FOLDER_ID, "03_GraphRAG产出")))
     meta = files.get("me_graphrag.db")
     if not meta:
         raise RuntimeError("me_graphrag.db not found in the Middle East Drive folder")
