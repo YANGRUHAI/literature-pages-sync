@@ -563,9 +563,9 @@ function stripReferenceList(text) {
 async function synthesizeAnswer(env, query, retrieval) {
   const prompt = buildPrompt(query, retrieval);
 
-  // Primary: Nous OpenAI-compatible endpoint. LLM_API_KEY must be a Pages
-  // Secret; base URL/model are ordinary Pages variables.
-  if (env.LLM_API_KEY) {
+  // Primary: Workers AI (see below). The Nous OpenAI-compatible endpoint is
+  // opt-in via LLM_PROVIDER=nous; its free model was a time-limited promo.
+  if (env.LLM_PROVIDER === "nous" && env.LLM_API_KEY) {
    try {
     const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
     const response = await fetch(`${baseUrl}/chat/completions`, {
