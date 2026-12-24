@@ -580,6 +580,8 @@ async function tryNous(env, prompt) {
       ],
       temperature: 0.2,
       max_tokens: 1200,
+      // Nous gateway rejects requests without a user tag (400 missing tags).
+      tags: ["user=literature-middle-east"],
     }),
   });
   if (!response.ok) {
