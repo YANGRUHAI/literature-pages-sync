@@ -551,6 +551,15 @@ function buildPrompt(query, retrieval) {
   return lines.join("\n");
 }
 
+// The page shows slice cards separately; citation codes [n] in the answer
+// jump to those cards. Strip any trailing reference list the model adds.
+function stripReferenceList(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const cut = lines.findIndex((line) =>
+    /^\s*(#{1,4}\s*)?(\*\*)?(参考文献|参考资料|引用文献|文献列表|References)(\*\*)?\s*[:：]?\s*$/.test(line));
+  return (cut >= 0 ? lines.slice(0, cut) : lines).join("\n").trim();
+}
+
 async function synthesizeAnswer(env, query, retrieval) {
   const prompt = buildPrompt(query, retrieval);
 
@@ -577,7 +586,7 @@ async function synthesizeAnswer(env, query, retrieval) {
     if (!response.ok) throw new Error(`LLM request failed: ${response.status}`);
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "nous_llm" };
+    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "nous_llm" };
   }
 
   // Fallback: Workers AI, then an extractive cited answer.
@@ -594,7 +603,7 @@ async function synthesizeAnswer(env, query, retrieval) {
     const text = typeof result === "string"
       ? result
       : result?.response || result?.result?.response || result?.choices?.[0]?.message?.content || "";
-    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "workers_ai" };
+    if (String(text).trim()) return { answer: stripReferenceList(text), answerMode: "workers_ai" };
   }
 
   return { answer: extractiveAnswer(query, retrieval), answerMode: "extractive" };
