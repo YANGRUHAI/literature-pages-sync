@@ -1,0 +1,33 @@
+name: Import Middle East embeddings into Pinecone
+
+on:
+  workflow_dispatch:
+
+jobs:
+  import-pinecone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Download corpus sources from Drive
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python3 scripts/download_me_d1_sources.py --output-dir corpus_input
+      - name: Download full GraphRAG database from Drive
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python3 scripts/download_me_full_db.py --output me_graphrag.db
+      - name: Build slim backend database from corpus
+        run: python3 scripts/build_me_d1.py --corpus-dir corpus_input --output-db slim.db
+      - name: Import embeddings into Pinecone
+        env:
+          PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
+        run: python3 scripts/import_pinecone.py --slim-db slim.db --full-db me_graphrag.db
