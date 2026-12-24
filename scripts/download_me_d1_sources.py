@@ -14,6 +14,7 @@ from sync_drive_to_pages import (
     list_folder_files,
     load_credentials,
     pick_latest_by_name,
+    resolve_layer_folder_id,
 )
 
 TOPIC_FOLDER_ID = "1to2zAmb3zlPWHYNMvfFXzMm4vxv1Eh-k"
@@ -27,7 +28,11 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     service = build("drive", "v3", credentials=load_credentials(), cache_discovery=False)
-    topic_files = pick_latest_by_name(list_folder_files(service, TOPIC_FOLDER_ID))
+    site_files = pick_latest_by_name(list_folder_files(
+        service, resolve_layer_folder_id(service, TOPIC_FOLDER_ID, "01_网站源码")))
+    corpus_files = pick_latest_by_name(list_folder_files(
+        service, resolve_layer_folder_id(service, TOPIC_FOLDER_ID, "02_语料母本")))
+    topic_files = {**corpus_files, **site_files}
     output_files = pick_latest_by_name(list_folder_files(service, MUSE_OUTPUT_FOLDER_ID))
 
     wanted: dict[str, dict] = {}
