@@ -1,0 +1,615 @@
+// Middle East Studies GraphRAG API for a same-site Cloudflare Pages Function.
+// Frontend contract: GET /api/query?q=...&llm=1 -> { answer, slices, ... }
+// Legacy template contract: POST /api/query { query, llm } -> same JSON shape.
+
+const SITE_BASE_URL = "https://literature-on-middle-east-studies.pages.dev/";
+const DEFAULT_WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast";
+const DEFAULT_EMBEDDING_MODEL = "@cf/baai/bge-m3";
+const DEFAULT_LLM_BASE_URL = "https://inference-api.nousresearch.com/v1";
+const DEFAULT_LLM_MODEL = "upstage/solar-mini-4-5:free";
+const STOP_BIGRAMS = new Set([
+  "什么", "怎么", "如何", "哪些", "哪个", "可以", "是不是", "有没有", "是否", "为什么",
+  "关于", "影响", "关系", "主要", "问题", "方面", "研究", "文献", "这批", "目前",
+  "一个", "一些", "他们", "我们", "进行", "通过", "以及", "之间", "存在", "具有",
+  "出现", "不会", "带来", "导致", "作用", "体现", "对比", "比较", "总结", "综述", "趋势",
+]);
+const COLLOQUIAL_BRIDGES = {
+  "政变": ["政权更迭", "政治动荡", "政权存续", "政局稳定", "社会动荡"],
+  "缺水": ["水资源短缺", "水安全", "水资源治理", "跨界水", "水政治"],
+  "水不够": ["水资源短缺", "水安全", "淡水危机", "干旱", "水政治"],
+  "打仗": ["武装冲突", "战争", "军事干预", "安全困境", "地缘冲突"],
+  "石油卖不动": ["能源转型", "去碳化", "经济多元化", "后石油", "食利国家"],
+  "找工作": ["青年失业", "劳动力市场", "就业", "人力资本"],
+  "没工作": ["青年失业", "就业", "社会不满"],
+  "赚钱": ["经济多元化", "非油经济", "财政收入", "主权财富基金"],
+  "AI": ["人工智能", "大模型", "数字主权", "科技转型"],
+  "人工智能": ["AI", "大模型", "数字化转型"],
+  "环保": ["气候变化", "绿色转型", "可再生能源", "碳中和"],
+  "难民": ["流离失所", "移民治理", "人道主义危机"],
+  "制裁": ["经济制裁", "极限施压", "金融封锁", "油气出口"],
+};
+const MACRO_HINTS = ["主要", "分歧", "争论", "趋势", "整体", "全局", "宏观", "综述", "几类", "哪些主题", "概括", "总结", "核心矛盾", "总体"];
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": status === 200 ? "public, max-age=300" : "no-store",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
+    },
+  });
+}
+
+function placeholders(values) {
+  return values.map(() => "?").join(",");
+}
+
+function unique(values) {
+  return [...new Set(values.filter(Boolean))];
+}
+
+export function extractQueryTerms(query) {
+  const q = String(query || "").trim().toLowerCase();
+  const terms = [];
+  for (const [key, expansions] of Object.entries(COLLOQUIAL_BRIDGES)) {
+    if (q.includes(key.toLowerCase())) terms.push(...expansions);
+  }
+  for (const segment of q.match(/[\u4e00-\u9fff]+/g) || []) {
+    const cleaned = segment.replace(
+      /(是不是|有没有|能不能|会不会|为什么|怎么样|怎么|如何|哪些|哪个|什么|的是|以及|之间|对|与|和|在|的|了|吗|呢|啊|吧|跟|给)/g,
+      " ",
+    );
+    for (const chunk of cleaned.split(/\s+/)) {
+      if (chunk.length < 2) continue;
+      if (chunk.length <= 6) terms.push(chunk);
+      for (let i = 0; i < chunk.length - 1; i += 1) {
+        const bigram = chunk.slice(i, i + 2);
+        if (!STOP_BIGRAMS.has(bigram)) terms.push(bigram);
+      }
+    }
+  }
+  for (const token of q.match(/[a-z0-9][a-z0-9_.-]*/g) || []) {
+    if (token.length >= 2) terms.push(token);
+  }
+  for (const token of q.match(/[\u0600-\u06ff]+/g) || []) {
+    if (token.length >= 2) terms.push(token);
+  }
+  return unique(terms).slice(0, 40);
+}
+
+function tokenizeForFts(text) {
+  const value = String(text || "").toLowerCase();
+  const tokens = [];
+  for (const segment of value.match(/[\u4e00-\u9fff]+/g) || []) {
+    if (segment.length === 1) tokens.push(segment);
+    else {
+      for (let i = 0; i < segment.length - 1; i += 1) tokens.push(segment.slice(i, i + 2));
+    }
+  }
+  for (const token of value.match(/[a-z0-9][a-z0-9_.-]*/g) || []) {
+    if (token.length >= 2) tokens.push(token);
+  }
+  for (const token of value.match(/[\u0600-\u06ff]+/g) || []) {
+    if (token.length >= 2) tokens.push(token);
+  }
+  return unique(tokens);
+}
+
+async function expandTerms(db, terms) {
+  const candidates = unique(terms.flatMap((term) => [term, ...tokenizeForFts(term)]))
+    .filter((term) => term.length >= 2)
+    .slice(0, 32);
+  if (!candidates.length) return { expandedTerms: terms, matchedEntities: [] };
+  try {
+    const groups = await db.prepare(
+      `SELECT DISTINCT group_id FROM equiv_groups WHERE term_norm IN (${placeholders(candidates)}) LIMIT 6`,
+    ).bind(...candidates.map((term) => term.toLowerCase())).all();
+    const groupIds = (groups.results || []).map((row) => row.group_id);
+    if (!groupIds.length) return { expandedTerms: terms, matchedEntities: [] };
+    const aliases = await db.prepare(
+      `SELECT term_raw FROM equiv_groups WHERE group_id IN (${placeholders(groupIds)}) LIMIT 40`,
+    ).bind(...groupIds).all();
+    const expanded = [...terms];
+    const matched = [];
+    for (const row of aliases.results || []) {
+      const raw = String(row.term_raw || "").trim();
+      if (raw) matched.push(raw);
+      expanded.push(...tokenizeForFts(raw).filter((term) => term.length <= 8));
+    }
+    return {
+      expandedTerms: unique(expanded).slice(0, 48),
+      matchedEntities: unique(matched).slice(0, 10),
+    };
+  } catch {
+    return { expandedTerms: terms, matchedEntities: [] };
+  }
+}
+
+function parseTags(raw) {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((tag) => {
+      if (tag && typeof tag === "object") return String(tag.name || tag.label || tag.value || "").trim();
+      const value = String(tag || "").trim();
+      return value.includes(":") ? value.split(":").slice(1).join(":").trim() : value;
+    }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function ftsSearch(db, terms, candidateLimit) {
+  const ftsTerms = unique(terms.flatMap((term) => tokenizeForFts(term)))
+    .filter((term) => term.length >= 2 && !STOP_BIGRAMS.has(term))
+    .slice(0, 32);
+  if (!ftsTerms.length) return [];
+  const matchExpr = ftsTerms.map((term) => `"${term.replace(/"/g, "")}"`).join(" OR ");
+  const result = await db.prepare(`
+    SELECT
+      s.slice_idx, s.slice_id, s.doc_id, s.p_idx, s.page_range, s.title_zh,
+      s.summary_zh, s.tags_json, s.node_id,
+      p.short_label, p.title_zh AS paper_title_zh, p.authors, p.year,
+      p.journal, p.doi, p.drive_url,
+      bm25(slices_fts, 5.0, 1.0, 4.0) AS bm25_score
+    FROM slices_fts
+    JOIN slices s ON s.slice_idx = slices_fts.rowid - 1
+    JOIN papers p ON p.p_idx = s.p_idx
+    WHERE slices_fts MATCH ?
+    ORDER BY bm25_score
+    LIMIT ?
+  `).bind(matchExpr, candidateLimit).all();
+  return result.results || [];
+}
+
+async function vectorSearch(env, query, candidateLimit) {
+  if (!env?.VECTORIZE || !env?.AI || typeof env.AI.run !== "function") return [];
+  const embedding = await env.AI.run(env.EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL, {
+    text: [query],
+  });
+  const vector = embedding?.data?.[0] || embedding?.result?.data?.[0];
+  if (!Array.isArray(vector) || !vector.length) return [];
+  const result = await env.VECTORIZE.query(vector, {
+    topK: Math.min(candidateLimit, 50),
+    returnMetadata: "indexed",
+  });
+  return (result.matches || []).map((match) => ({
+    slice_idx: Number(match.metadata?.slice_idx ?? match.id),
+    vector_score: Number(match.score || 0),
+  })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
+}
+
+async function retrieve(env, query, topK) {
+  const db = env.DB;
+  const terms = extractQueryTerms(query);
+  const candidateLimit = Math.max(topK * 6, 40);
+
+  // 1) FTS5/keyword recall with the user's own terms.
+  const initialRows = await ftsSearch(db, terms, candidateLimit);
+
+  // 2) Alias/equivalent-term expansion, then a second FTS5 recall.
+  const { expandedTerms, matchedEntities } = await expandTerms(db, terms);
+  const expandedRows = expandedTerms.length > terms.length
+    ? await ftsSearch(db, expandedTerms, candidateLimit)
+    : [];
+
+  const bySlice = new Map();
+  const addCandidate = (row, bonus) => {
+    const existing = bySlice.get(row.slice_idx);
+    const bm25Score = -Number(row.bm25_score || 0) + bonus;
+    if (!existing || bm25Score > existing.bm25Score) {
+      bySlice.set(row.slice_idx, { row, bm25Score });
+    }
+  };
+  initialRows.forEach((row) => addCandidate(row, 2));
+  expandedRows.forEach((row) => addCandidate(row, 0));
+
+  // Optional semantic recall. Vectorize does the dot products; the Function
+  // never scans embeddings itself.
+  let vectorUsed = false;
+  try {
+    const vectorHits = await vectorSearch(env, query, candidateLimit);
+    const missing = vectorHits.filter((hit) => !bySlice.has(hit.slice_idx));
+    if (missing.length) {
+      const ids = missing.map((hit) => hit.slice_idx);
+      const rows = await db.prepare(`
+        SELECT
+          s.slice_idx, s.slice_id, s.doc_id, s.p_idx, s.page_range, s.title_zh,
+          s.summary_zh, s.tags_json, s.node_id,
+          p.short_label, p.title_zh AS paper_title_zh, p.authors, p.year,
+          p.journal, p.doi, p.drive_url, 0 AS bm25_score
+        FROM slices s
+        JOIN papers p ON p.p_idx = s.p_idx
+        WHERE s.slice_idx IN (${placeholders(ids)})
+      `).bind(...ids).all();
+      const scoreById = new Map(missing.map((hit) => [hit.slice_idx, hit.vector_score]));
+      for (const row of rows.results || []) {
+        bySlice.set(row.slice_idx, {
+          row,
+          bm25Score: 8 + (scoreById.get(row.slice_idx) || 0) * 10,
+        });
+      }
+    }
+    vectorUsed = vectorHits.length > 0;
+  } catch {
+    vectorUsed = false;
+  }
+
+  const result = { results: [...bySlice.values()].map((item) => ({
+    ...item.row,
+    bm25_score: -item.bm25Score,
+  })) };
+  if (!result.results.length) {
+    return {
+      terms, expandedTerms, matchedEntities, vectorUsed,
+      slices: [], graphEdges: [], communities: [], conflicts: [],
+    };
+  }
+
+  const queryLower = query.toLowerCase();
+  const scored = (result.results || []).map((row) => {
+    const tags = parseTags(row.tags_json);
+    const blob = `${row.title_zh || ""} ${row.summary_zh || ""} ${tags.join(" ")} ${row.paper_title_zh || ""}`.toLowerCase();
+    const exactTerms = terms.filter((term) => term.length >= 2 && blob.includes(term.toLowerCase())).length;
+    const phraseBonus = queryLower.length >= 4 && blob.includes(queryLower) ? 4 : 0;
+    return {
+      row,
+      tags,
+      score: -Number(row.bm25_score || 0) + exactTerms * 1.5 + phraseBonus,
+    };
+  }).sort((a, b) => b.score - a.score);
+
+  const slices = [];
+  const perPaper = new Map();
+  for (const item of scored) {
+    const count = perPaper.get(item.row.p_idx) || 0;
+    if (count >= 2) continue;
+    perPaper.set(item.row.p_idx, count + 1);
+    const row = item.row;
+    slices.push({
+      slice_idx: row.slice_idx,
+      slice_id: row.slice_id,
+      doc_id: row.doc_id,
+      page_range: row.page_range,
+      title_zh: row.title_zh,
+      summary_zh: row.summary_zh,
+      tags: item.tags,
+      node_id: row.node_id,
+      deep_link: `${SITE_BASE_URL}#tag-${row.node_id}`,
+      score: Number(item.score.toFixed(4)),
+      paper: {
+        short_label: row.short_label,
+        title_zh: row.paper_title_zh,
+        authors: row.authors,
+        year: row.year,
+        journal: row.journal,
+        doi: row.doi,
+        drive_url: row.drive_url,
+      },
+    });
+    if (slices.length >= topK) break;
+  }
+
+  const graphEdges = [];
+  const seenEdges = new Set();
+  const addEdges = (rows) => {
+    for (const row of rows || []) {
+      const key = [row.src_name, row.rel_type, row.dst_name, row.layer, row.slice_id].join("\u0000");
+      if (seenEdges.has(key)) continue;
+      seenEdges.add(key);
+      graphEdges.push({
+        src: row.src_name,
+        rel_type: row.rel_type,
+        rel_label: row.rel_label,
+        dst: row.dst_name,
+        note_zh: row.note_zh,
+        layer: row.layer,
+        src_node_id: row.src_node_id,
+        dst_node_id: row.dst_node_id,
+        slice_id: row.slice_id,
+        doc_id: row.doc_id,
+        weight: row.weight,
+      });
+    }
+  };
+
+  if (slices.length) {
+    // 3a) First hop: relations attached to the recalled slices.
+    const sliceIndexes = slices.map((slice) => slice.slice_idx);
+    const direct = await db.prepare(`
+      SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
+             r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
+      FROM relations r
+      LEFT JOIN slices s ON s.slice_idx = r.slice_idx
+      WHERE r.slice_idx IN (${placeholders(sliceIndexes)})
+      ORDER BY r.weight DESC
+      LIMIT 40
+    `).bind(...sliceIndexes).all();
+    addEdges(direct.results);
+
+    const relationQuery = async (concepts, limit) => {
+      if (!concepts.length) return [];
+      const rows = await db.prepare(`
+        SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
+               r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
+        FROM relations r
+        LEFT JOIN slices s ON s.slice_idx = r.slice_idx
+        WHERE r.src_norm IN (${placeholders(concepts)})
+           OR r.dst_norm IN (${placeholders(concepts)})
+        ORDER BY CASE WHEN r.layer = 'macro' THEN 0 ELSE 1 END, r.weight DESC
+        LIMIT ?
+      `).bind(...concepts, ...concepts, limit).all();
+      return rows.results || [];
+    };
+
+    // 3b) Second hop: expand through concepts reached in the first hop,
+    // plus matched aliases/entities and the strongest slice tags.
+    const firstHopConcepts = unique([
+      ...matchedEntities,
+      ...terms.filter((term) => term.length >= 2 && term.length <= 12),
+      ...slices.flatMap((slice) => slice.tags.slice(0, 4)),
+      ...graphEdges.flatMap((edge) => [edge.src, edge.dst]),
+    ]).slice(0, 24).map((concept) => concept.toLowerCase());
+    const beforeSecondHop = graphEdges.length;
+    addEdges(await relationQuery(firstHopConcepts, 35));
+
+    const secondHopConcepts = unique(
+      graphEdges.slice(beforeSecondHop).flatMap((edge) => [edge.src, edge.dst]),
+    ).slice(0, 16).map((concept) => concept.toLowerCase());
+    addEdges(await relationQuery(secondHopConcepts, 20));
+  }
+
+  const communities = [];
+  const seenCommunities = new Set();
+  const communityTerms = unique([...matchedEntities, ...terms])
+    .filter((term) => term.length >= 2 && term.length <= 12)
+    .slice(0, 6);
+  for (const term of communityTerms) {
+    const like = `%${term}%`;
+    const rows = await db.prepare(`
+      SELECT id, name, full_chain, doc_count, slice_count, summary_zh, url
+      FROM communities
+      WHERE name LIKE ? OR top_entities_json LIKE ? OR summary_zh LIKE ?
+      ORDER BY doc_count DESC
+      LIMIT 3
+    `).bind(like, like, like).all();
+    for (const row of rows.results || []) {
+      if (seenCommunities.has(row.id)) continue;
+      seenCommunities.add(row.id);
+      communities.push({
+        id: row.id,
+        name: row.name,
+        full_chain: row.full_chain,
+        doc_count: row.doc_count,
+        slice_count: row.slice_count,
+        summary_zh: row.summary_zh,
+        url: row.url || `${SITE_BASE_URL}#tag-${row.id}`,
+      });
+      if (communities.length >= (MACRO_HINTS.some((hint) => query.includes(hint)) ? 5 : 3)) break;
+    }
+    if (communities.length >= 5) break;
+  }
+
+  const positive = new Map();
+  const negative = new Map();
+  for (const edge of graphEdges) {
+    const target = ["drives", "supports"].includes(edge.rel_type)
+      ? positive
+      : ["constrains", "risks"].includes(edge.rel_type) ? negative : null;
+    if (!target) continue;
+    if (!target.has(edge.dst)) target.set(edge.dst, []);
+    target.get(edge.dst).push(edge);
+  }
+  const conflicts = [...positive.keys()]
+    .filter((concept) => negative.has(concept))
+    .slice(0, 4)
+    .map((concept) => ({
+      concept,
+      positive: positive.get(concept).slice(0, 2),
+      negative_or_risk: negative.get(concept).slice(0, 2),
+    }));
+
+  return {
+    terms,
+    expandedTerms,
+    matchedEntities,
+    vectorUsed,
+    slices,
+    graphEdges: graphEdges.slice(0, 24),
+    communities,
+    conflicts,
+  };
+}
+
+function extractiveAnswer(query, retrieval) {
+  if (!retrieval.slices.length) return "";
+  const lines = ["## 核心结论"];
+  if (retrieval.communities.length) {
+    lines.push(`${retrieval.communities[0].summary_zh} [1]`);
+  } else {
+    lines.push(`与“${query}”直接相关的文献主要从以下几个方面展开，结论需要结合具体国家、时期和制度条件理解。 [1]`);
+  }
+  lines.push("", "## 文献证据");
+  retrieval.slices.slice(0, 5).forEach((slice, index) => {
+    const summary = String(slice.summary_zh || "").trim();
+    lines.push(`- **${slice.title_zh || slice.paper.title_zh || "相关段落"}**：${summary.slice(0, 220)}${summary.length > 220 ? "……" : ""} [${index + 1}]`);
+  });
+  if (retrieval.graphEdges.length) {
+    lines.push("", "## 关系链");
+    for (const edge of retrieval.graphEdges.slice(0, 6)) {
+      lines.push(`- ${edge.src} —${edge.rel_label}→ ${edge.dst}${edge.note_zh ? `：${edge.note_zh}` : ""}`);
+    }
+  }
+  if (retrieval.conflicts.length) {
+    lines.push("", "## 张力与分歧");
+    for (const conflict of retrieval.conflicts) {
+      const pos = conflict.positive.map((edge) => `${edge.src}${edge.rel_label}`).join("；");
+      const neg = conflict.negative_or_risk.map((edge) => `${edge.src}${edge.rel_label}`).join("；");
+      lines.push(`- 围绕“${conflict.concept}”，正向作用包括${pos}；制约或风险包括${neg}。`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildPrompt(query, retrieval) {
+  const lines = [
+    "你是一位严谨的中东研究学术助理。只能依据下面检索到的证据回答，不得编造文献、数字或观点。",
+    "用中文回答。先给出核心结论，再分点展开逻辑链条；每个关键判断句末用 [编号] 标注对应文献。",
+    "如果证据中同时存在驱动/支撑与制约/风险，明确写出张力。证据不足时直接说明。",
+    "不要输出参考文献列表，页面会单独展示相关文献卡片。",
+    "",
+    `问题：${query}`,
+    "",
+    "【主题社区概况】",
+    ...retrieval.communities.map((community) => `- ${community.summary_zh}`),
+    "",
+    "【文献段落证据】",
+  ];
+  retrieval.slices.forEach((slice, index) => {
+    lines.push(
+      `[${index + 1}] ${slice.paper.short_label || ""} (${slice.paper.year || ""}, ${slice.page_range || ""}) | ${slice.title_zh || ""}`,
+      `摘要：${slice.summary_zh || ""}`,
+      `标签：${slice.tags.join("、")}`,
+    );
+  });
+  lines.push("", "【关系链】");
+  for (const edge of retrieval.graphEdges.slice(0, 15)) {
+    lines.push(`- ${edge.src} —[${edge.rel_label}]→ ${edge.dst}：${edge.note_zh || ""}`);
+  }
+  return lines.join("\n");
+}
+
+async function synthesizeAnswer(env, query, retrieval) {
+  const prompt = buildPrompt(query, retrieval);
+
+  // Primary: Nous OpenAI-compatible endpoint. LLM_API_KEY must be a Pages
+  // Secret; base URL/model are ordinary Pages variables.
+  if (env.LLM_API_KEY) {
+    const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
+    const response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LLM_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
+        messages: [
+          { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.2,
+        max_tokens: 1200,
+      }),
+    });
+    if (!response.ok) throw new Error(`LLM request failed: ${response.status}`);
+    const payload = await response.json();
+    const text = payload?.choices?.[0]?.message?.content || "";
+    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "nous_llm" };
+  }
+
+  // Fallback: Workers AI, then an extractive cited answer.
+  if (env.AI && typeof env.AI.run === "function") {
+    const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
+    const result = await env.AI.run(model, {
+      messages: [
+        { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+      max_tokens: 1200,
+    });
+    const text = typeof result === "string"
+      ? result
+      : result?.response || result?.result?.response || result?.choices?.[0]?.message?.content || "";
+    if (String(text).trim()) return { answer: String(text).trim(), answerMode: "workers_ai" };
+  }
+
+  return { answer: extractiveAnswer(query, retrieval), answerMode: "extractive" };
+}
+
+export async function handleQuery(request, env) {
+  if (!env.DB || typeof env.DB.prepare !== "function") {
+    return jsonResponse({
+      error: "D1 database binding DB is not configured.",
+      answer: "",
+      slices: [],
+    }, 503);
+  }
+
+  const url = new URL(request.url);
+  let query = url.searchParams.get("q") || url.searchParams.get("query") || "";
+  let llm = ["1", "true", "yes"].includes(String(url.searchParams.get("llm") || "").toLowerCase());
+  let topK = Number(url.searchParams.get("top_k") || url.searchParams.get("topK") || 8);
+
+  if (request.method === "POST") {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({ error: "Request body must be JSON.", answer: "", slices: [] }, 400);
+    }
+    query = body.query || body.q || query;
+    llm = body.llm === true || body.llm === 1 || body.llm === "1" || llm;
+    topK = Number(body.top_k || body.topK || topK);
+  }
+
+  query = String(query || "").trim();
+  if (!query) {
+    return jsonResponse({ error: "Missing query parameter q.", answer: "", slices: [] }, 400);
+  }
+  if (query.length > 500) {
+    return jsonResponse({ error: "Query is too long.", answer: "", slices: [] }, 400);
+  }
+  topK = Math.max(1, Math.min(12, Number.isFinite(topK) ? Math.floor(topK) : 8));
+
+  const retrieval = await retrieve(env, query, topK);
+  let answer = "";
+  let answerMode = "none";
+  if (retrieval.slices.length) {
+    if (llm) {
+      try {
+        ({ answer, answerMode } = await synthesizeAnswer(env, query, retrieval));
+      } catch {
+        answer = extractiveAnswer(query, retrieval);
+        answerMode = "extractive_fallback";
+      }
+    } else {
+      answer = extractiveAnswer(query, retrieval);
+      answerMode = "extractive";
+    }
+  }
+
+  return jsonResponse({
+    query,
+    answer,
+    answer_mode: answerMode,
+    slices: retrieval.slices,
+    evidence: retrieval.slices,
+    graph_edges: retrieval.graphEdges,
+    edges: retrieval.graphEdges,
+    communities: retrieval.communities,
+    conflict_perspectives: retrieval.conflicts,
+    matched_canonical_entities: retrieval.matchedEntities,
+    query_terms: retrieval.terms.slice(0, 12),
+    mode: retrieval.vectorUsed ? "d1_fts_vector_graph" : "d1_fts_alias_graph",
+    vector_index_active: retrieval.vectorUsed,
+  });
+}
+
+export function handleHealth(env) {
+  return jsonResponse({
+    ok: Boolean(env.DB),
+    database_binding: Boolean(env.DB),
+    workers_ai_binding: Boolean(env.AI),
+    vectorize_binding: Boolean(env.VECTORIZE),
+    llm_secret_configured: Boolean(env.LLM_API_KEY),
+    llm_base_url: env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL,
+    llm_model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
+  }, env.DB ? 200 : 503);
+}

@@ -12,10 +12,12 @@ Hardened for 100,000+ papers & zero-maintenance operation:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -52,6 +54,8 @@ SITES = [
 ]
 
 STATE_FILE = Path(".sync_state/state.json")
+ME_API_SOURCE_DIR = Path("cloudflare/me")
+ME_WRANGLER_GENERATED = ME_API_SOURCE_DIR / "wrangler.generated.toml"
 
 
 def load_credentials() -> service_account.Credentials:
@@ -142,6 +146,86 @@ def write_cloudflare_headers(dist_dir: Path, shards_dir_name: str) -> None:
         "  Cache-Control: public, max-age=300, must-revalidate\n"
     )
     (dist_dir / "_headers").write_text(headers_content, encoding="utf-8")
+
+
+def install_middle_east_api(dist_dir: Path) -> tuple[str, bool]:
+    """Generate the Pages Function binding configuration for Middle East.
+
+    The Function source lives in cloudflare/me/functions and is deployed with
+    the same Pages project; no independent Worker is created. The D1 database
+    itself is imported separately in daily chunks. ME_D1_DATABASE_ID is a
+    GitHub Actions variable (not a secret). Without it, the static site still
+    deploys without the Function bindings.
+    """
+    changed = False
+    digest = hashlib.sha256()
+    function_files = [
+        ME_API_SOURCE_DIR / "functions" / "api" / "query.js",
+        ME_API_SOURCE_DIR / "functions" / "api" / "health.js",
+        ME_API_SOURCE_DIR / "functions" / "_lib" / "graphrag.js",
+    ]
+    for source in function_files:
+        if not source.exists():
+            raise RuntimeError(f"Missing Middle East Pages Function file: {source}")
+        digest.update(str(source).encode("utf-8"))
+        digest.update(source.read_bytes())
+
+    database_id = os.environ.get("ME_D1_DATABASE_ID", "").strip()
+    database_name = os.environ.get("ME_D1_DATABASE_NAME", "me-graphrag").strip() or "me-graphrag"
+    workers_ai_model = os.environ.get(
+        "ME_WORKERS_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
+    ).strip()
+    llm_base_url = os.environ.get(
+        "ME_LLM_BASE_URL", "https://inference-api.nousresearch.com/v1"
+    ).strip()
+    llm_model = os.environ.get("ME_LLM_MODEL", "upstage/solar-mini-4-5:free").strip()
+    vectorize_index = os.environ.get("ME_VECTORIZE_INDEX", "").strip()
+    digest.update(
+        "\0".join([
+            database_id, database_name, workers_ai_model,
+            llm_base_url, llm_model, vectorize_index,
+        ]).encode("utf-8")
+    )
+
+    if database_id:
+        config = (
+            'name = "literature-on-middle-east-studies"\n'
+            'pages_build_output_dir = "../../dist/middle_east"\n'
+            'compatibility_date = "2025-01-01"\n\n'
+            '[vars]\n'
+            f'WORKERS_AI_MODEL = {json.dumps(workers_ai_model)}\n'
+            f'LLM_BASE_URL = {json.dumps(llm_base_url)}\n'
+            f'LLM_MODEL = {json.dumps(llm_model)}\n\n'
+            '[ai]\n'
+            'binding = "AI"\n\n'
+            '[[d1_databases]]\n'
+            'binding = "DB"\n'
+            f'database_name = {json.dumps(database_name)}\n'
+            f'database_id = {json.dumps(database_id)}\n'
+        )
+        if vectorize_index:
+            config += (
+                '\n[[vectorize]]\n'
+                'binding = "VECTORIZE"\n'
+                f'index_name = {json.dumps(vectorize_index)}\n'
+            )
+        if (
+            not ME_WRANGLER_GENERATED.exists()
+            or ME_WRANGLER_GENERATED.read_text(encoding="utf-8") != config
+        ):
+            ME_WRANGLER_GENERATED.write_text(config, encoding="utf-8")
+            changed = True
+    else:
+        print(
+            "  [WARN] ME_D1_DATABASE_ID is not set; deploying without the "
+            "Pages Function D1/AI bindings. /api/query will not be available "
+            "until it is configured."
+        )
+        if ME_WRANGLER_GENERATED.exists():
+            ME_WRANGLER_GENERATED.unlink()
+            changed = True
+
+    return digest.hexdigest(), changed
 
 
 def verify_shard_completeness(index_path: Path, shards_dir: Path) -> list[str]:
@@ -242,6 +326,12 @@ def sync_site(service: Any, site: dict[str, Any], prev_state: dict[str, str]) ->
         return False, prev_state
 
     write_cloudflare_headers(dist_dir, site["shards_dir_name"])
+    if site["key"] == "me":
+        api_signature, api_changed = install_middle_east_api(dist_dir)
+        new_state["_api"] = api_signature
+        if prev_state.get("_api") != api_signature:
+            api_changed = True
+        changed = changed or api_changed
     print(
         f"  Summary: total={len(desired)}, downloaded={downloaded}, "
         f"cached={skipped}, removed={removed}, changed={changed}"
