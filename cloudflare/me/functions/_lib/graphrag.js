@@ -558,7 +558,10 @@ function buildPrompt(query, retrieval) {
 // The page shows slice cards separately; citation codes [n] in the answer
 // jump to those cards. Strip any trailing reference list the model adds.
 function stripReferenceList(text) {
-  const lines = String(text || "").split(/\r?\n/);
+  // Some models emit full-width citation brackets 【n】; the page only
+  // recognizes [n] for click-to-card jumps. Normalize before returning.
+  const normalized = String(text || "").replace(/【(\d{1,2})】/g, "[$1]");
+  const lines = normalized.split(/\r?\n/);
   const cut = lines.findIndex((line) =>
     /^\s*(#{1,4}\s*)?(\*\*)?(参考文献|参考资料|引用文献|文献列表|References)(\*\*)?\s*[:：]?\s*$/.test(line));
   return (cut >= 0 ? lines.slice(0, cut) : lines).join("\n").trim();
