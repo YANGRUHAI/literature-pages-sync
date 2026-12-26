@@ -4,6 +4,11 @@
 Reads embeddings from the full me_graphrag.db and slice_idx mapping from
 the slim backend DB. Creates index `me-slices` (1024-dim, cosine) if it
 does not exist. Requires PINECONE_API_KEY env var.
+
+Entity-description vectors (graph_entity_embeddings in the master db,
+precomputed locally with bge-m3, same model/dimension/normalization as
+slice vectors) are upserted into the "entities" namespace of the same
+index for semantic entity-seed matching.
 """
 import argparse
 import json
@@ -80,6 +85,29 @@ def main():
         call("POST", f"https://{host}/vectors/upsert", key, {"vectors": batch})
         total += len(batch)
     print("upserted total:", total)
+    # Entity-description vectors -> "entities" namespace (same index).
+    has_ent = full.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' "
+        "AND name='graph_entity_embeddings'").fetchone()[0]
+    if has_ent:
+        batch, ent_total = [], 0
+        for entity_id, blob in full.execute(
+                "SELECT entity_id, vec_blob FROM graph_entity_embeddings"):
+            batch.append({"id": f"ent_{entity_id}",
+                          "values": list(struct.unpack("<1024f", blob)),
+                          "metadata": {"entity_id": entity_id}})
+            if len(batch) >= 200:
+                call("POST", f"https://{host}/vectors/upsert", key,
+                     {"vectors": batch, "namespace": "entities"})
+                ent_total += len(batch)
+                batch = []
+        if batch:
+            call("POST", f"https://{host}/vectors/upsert", key,
+                 {"vectors": batch, "namespace": "entities"})
+            ent_total += len(batch)
+        print("entity vectors upserted:", ent_total)
+    else:
+        print("no graph_entity_embeddings table; entities namespace skipped")
     stats = call("POST", f"https://{host}/describe_index_stats", key, {})
     print("index stats:", json.dumps(stats))
     return 0
