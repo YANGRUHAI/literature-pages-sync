@@ -797,7 +797,7 @@ async function globalCommunityMap(env, query) {
   return { text: filled.join("\n"), communities: rows.length, batches: filled.length };
 }
 
-async function synthesizeAnswer(env, query, retrieval) {
+async function preparePrompt(env, query, retrieval) {
   let prompt = buildPrompt(query, retrieval);
   retrieval.globalSearch = null;
   if (isMacroQuery(query)) {
@@ -814,6 +814,11 @@ async function synthesizeAnswer(env, query, retrieval) {
       ].join("\n");
     }
   }
+  return prompt;
+}
+
+async function synthesizeAnswer(env, query, retrieval) {
+  const prompt = await preparePrompt(env, query, retrieval);
   // Workers AI 8B is primary (evidence does the heavy lifting; the model only
   // connects and polishes). Nous is the backup when its key is configured;
   // LLM_PROVIDER=nous swaps the order.
@@ -835,6 +840,141 @@ async function synthesizeAnswer(env, query, retrieval) {
   return { answer: extractiveAnswer(query, retrieval), answerMode: "extractive" };
 }
 
+
+// ---- Streaming generation (SSE) ----
+// Workers AI with stream:true returns an SSE ReadableStream of
+// data: {"response": "..."} chunks. Nous/OpenAI-compatible streams
+// data: {"choices":[{"delta":{"content":"..."}}]}. Both are normalized
+// to plain text deltas here.
+async function* parseSseDeltas(stream, pick) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const text = pick(JSON.parse(data));
+        if (text) yield text;
+      } catch { /* ignore partial/non-JSON keepalive lines */ }
+    }
+  }
+}
+
+async function* streamWorkersAi(env, prompt) {
+  const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
+  const stream = await env.AI.run(model, {
+    messages: [
+      { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+      { role: "user", content: prompt },
+    ],
+    temperature: 0.2,
+    max_tokens: 1200,
+    stream: true,
+  });
+  if (!stream || typeof stream.getReader !== "function") {
+    throw new Error("Workers AI did not return a stream");
+  }
+  yield* parseSseDeltas(stream, (j) =>
+    j?.response || j?.choices?.[0]?.delta?.content || "");
+}
+
+async function* streamNous(env, prompt) {
+  const baseUrl = String(env.LLM_BASE_URL || DEFAULT_LLM_BASE_URL).replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.LLM_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
+      messages: [
+        { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+      max_tokens: 1200,
+      stream: true,
+      tags: ["user=literature-middle-east"],
+    }),
+  });
+  if (!response.ok || !response.body) {
+    const detail = (await response.text().catch(() => "")).slice(0, 300);
+    throw new Error(`LLM request failed: ${response.status} ${detail}`);
+  }
+  yield* parseSseDeltas(response.body, (j) =>
+    j?.choices?.[0]?.delta?.content || j?.response || "");
+}
+
+// Yields {type:"delta",text} then {type:"done",answer,answerMode}.
+// Three-level fallback: primary stream -> backup stream -> extractive.
+// A stream that fails after emitting text is not retried (would duplicate).
+async function* synthesizeAnswerStream(env, query, retrieval) {
+  const prompt = await preparePrompt(env, query, retrieval);
+  const suffix = retrieval.globalSearch ? "_global" : "";
+  const attempts = [];
+  const nous = env.LLM_API_KEY
+    ? { mode: "nous_llm", gen: () => streamNous(env, prompt) } : null;
+  const workers = env.AI && typeof env.AI.run === "function"
+    ? { mode: "workers_ai", gen: () => streamWorkersAi(env, prompt) } : null;
+  if (env.LLM_PROVIDER === "nous") attempts.push(nous, workers);
+  else attempts.push(workers, nous);
+  for (const attempt of attempts) {
+    if (!attempt) continue;
+    let full = "";
+    try {
+      for await (const delta of attempt.gen()) {
+        full += delta;
+        yield { type: "delta", text: delta };
+      }
+    } catch (error) {
+      env.__llmError = String(error?.message || error).slice(0, 400);
+      if (full.trim()) {
+        yield { type: "done", answer: stripReferenceList(full), answerMode: attempt.mode + suffix };
+        return;
+      }
+      continue;
+    }
+    if (full.trim()) {
+      yield { type: "done", answer: stripReferenceList(full), answerMode: attempt.mode + suffix };
+      return;
+    }
+  }
+  const answer = extractiveAnswer(query, retrieval);
+  yield { type: "delta", text: answer };
+  yield { type: "done", answer, answerMode: "extractive" };
+}
+
+function retrievalPayload(query, retrieval) {
+  return {
+    query,
+    slices: retrieval.slices,
+    evidence: retrieval.slices,
+    graph_edges: retrieval.graphEdges,
+    edges: retrieval.graphEdges,
+    communities: retrieval.communities,
+    conflict_perspectives: retrieval.conflicts,
+    matched_canonical_entities: retrieval.matchedEntities,
+    entity_seeds: (retrieval.entitySeeds || []).map((seed) => ({
+      name: seed.name, type: seed.type, mention_count: seed.mention_count,
+      match: seed.match || "lexical",
+      ...(seed.score != null ? { score: seed.score } : {}),
+    })),
+    query_terms: retrieval.terms.slice(0, 12),
+    mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
+    vector_index_active: retrieval.vectorUsed,
+  };
+}
+
 export async function handleQuery(request, env) {
   if (!env.DATABASE_URL) {
     return jsonResponse({
@@ -848,6 +988,7 @@ export async function handleQuery(request, env) {
   let query = url.searchParams.get("q") || url.searchParams.get("query") || "";
   let llm = ["1", "true", "yes"].includes(String(url.searchParams.get("llm") || "").toLowerCase());
   let topK = Number(url.searchParams.get("top_k") || url.searchParams.get("topK") || 8);
+  let stream = ["1", "true", "yes"].includes(String(url.searchParams.get("stream") || "").toLowerCase());
 
   if (request.method === "POST") {
     let body = {};
@@ -859,6 +1000,7 @@ export async function handleQuery(request, env) {
     query = body.query || body.q || query;
     llm = body.llm === true || body.llm === 1 || body.llm === "1" || llm;
     topK = Number(body.top_k || body.topK || topK);
+    stream = body.stream === true || body.stream === 1 || body.stream === "1" || stream;
   }
 
   query = String(query || "").trim();
@@ -871,6 +1013,45 @@ export async function handleQuery(request, env) {
   topK = Math.max(1, Math.min(12, Number.isFinite(topK) ? Math.floor(topK) : 8));
 
   const retrieval = await retrieve(env, query, topK);
+
+  if (stream && llm && retrieval.slices.length) {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream({
+      async start(controller) {
+        const send = (event, data) => controller.enqueue(
+          encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        try {
+          send("meta", retrievalPayload(query, retrieval));
+          for await (const ev of synthesizeAnswerStream(env, query, retrieval)) {
+            if (ev.type === "delta") send("delta", { text: ev.text });
+            else send("done", {
+              answer: ev.answer,
+              answer_mode: ev.answerMode,
+              global_search: retrieval.globalSearch || null,
+              llm_error: env.__llmError || null,
+            });
+          }
+        } catch (error) {
+          send("done", {
+            answer: extractiveAnswer(query, retrieval),
+            answer_mode: "extractive_fallback",
+            global_search: retrieval.globalSearch || null,
+            llm_error: String(error?.message || error).slice(0, 400),
+          });
+        } finally {
+          controller.close();
+        }
+      },
+    });
+    return new Response(body, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
   let answer = "";
   let answerMode = "none";
   if (retrieval.slices.length) {
@@ -888,25 +1069,10 @@ export async function handleQuery(request, env) {
   }
 
   return jsonResponse({
-    query,
+    ...retrievalPayload(query, retrieval),
     answer,
     answer_mode: answerMode,
-    slices: retrieval.slices,
-    evidence: retrieval.slices,
-    graph_edges: retrieval.graphEdges,
-    edges: retrieval.graphEdges,
-    communities: retrieval.communities,
-    conflict_perspectives: retrieval.conflicts,
-    matched_canonical_entities: retrieval.matchedEntities,
-    entity_seeds: (retrieval.entitySeeds || []).map((seed) => ({
-      name: seed.name, type: seed.type, mention_count: seed.mention_count,
-      match: seed.match || "lexical",
-      ...(seed.score != null ? { score: seed.score } : {}),
-    })),
     global_search: retrieval.globalSearch || null,
-    query_terms: retrieval.terms.slice(0, 12),
-    mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
-    vector_index_active: retrieval.vectorUsed,
     llm_error: env.__llmError || null,
   });
 }
