@@ -211,31 +211,43 @@ async function ftsSearch(env, terms, candidateLimit) {
   `, [tsquery, candidateLimit]);
 }
 
-async function vectorSearch(env, query, candidateLimit) {
-  if (!env?.AI || typeof env.AI.run !== "function") return [];
+
+async function embedQuery(env, query) {
+  if (!env?.AI || typeof env.AI.run !== "function") return null;
   const embedding = await env.AI.run(env.EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL, {
     text: [query],
   });
   const vector = embedding?.data?.[0] || embedding?.result?.data?.[0];
-  if (!Array.isArray(vector) || !vector.length) return [];
+  return Array.isArray(vector) && vector.length ? vector : null;
+}
+
+async function pineconeQuery(env, vector, topK, namespace) {
+  const response = await fetch(`https://${env.PINECONE_INDEX_HOST}/query`, {
+    method: "POST",
+    headers: {
+      "Api-Key": env.PINECONE_API_KEY,
+      "Content-Type": "application/json",
+      "X-Pinecone-API-Version": "2025-04",
+    },
+    body: JSON.stringify({
+      vector,
+      topK,
+      includeMetadata: true,
+      ...(namespace ? { namespace } : {}),
+    }),
+  });
+  if (!response.ok) throw new Error(`Pinecone query failed: ${response.status}`);
+  const payload = await response.json();
+  return payload.matches || [];
+}
+
+async function vectorSearch(env, query, candidateLimit) {
+  const vector = await embedQuery(env, query);
+  if (!vector) return [];
   // Primary: Pinecone serverless index (dedicated vector store).
   if (env.PINECONE_API_KEY && env.PINECONE_INDEX_HOST) {
-    const response = await fetch(`https://${env.PINECONE_INDEX_HOST}/query`, {
-      method: "POST",
-      headers: {
-        "Api-Key": env.PINECONE_API_KEY,
-        "Content-Type": "application/json",
-        "X-Pinecone-API-Version": "2025-04",
-      },
-      body: JSON.stringify({
-        vector,
-        topK: Math.min(candidateLimit, 50),
-        includeMetadata: true,
-      }),
-    });
-    if (!response.ok) throw new Error(`Pinecone query failed: ${response.status}`);
-    const payload = await response.json();
-    return (payload.matches || []).map((match) => ({
+    const matches = await pineconeQuery(env, vector, Math.min(candidateLimit, 50));
+    return matches.map((match) => ({
       slice_idx: Number(match.metadata?.slice_idx ?? match.id),
       vector_score: Number(match.score || 0),
     })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
@@ -254,6 +266,39 @@ async function vectorSearch(env, query, candidateLimit) {
 }
 
 
+
+// Semantic entity seeds: question vector vs entity-description vectors in
+// the Pinecone "entities" namespace (standard GraphRAG local search seed
+// matching). Silent empty on any failure or before the namespace is filled.
+async function semanticEntitySeeds(env, query) {
+  if (!env.PINECONE_API_KEY || !env.PINECONE_INDEX_HOST) return [];
+  const vector = await embedQuery(env, query);
+  if (!vector) return [];
+  const matches = await pineconeQuery(env, vector, 8, "entities");
+  const hits = matches
+    .map((match) => ({
+      id: Number(match.metadata?.entity_id ?? String(match.id).replace(/^ent_/, "")),
+      score: Number(match.score || 0),
+    }))
+    .filter((hit) => Number.isInteger(hit.id) && hit.id > 0 && hit.score >= 0.5)
+    .slice(0, 5);
+  if (!hits.length) return [];
+  const rows = await neonQuery(env, `
+    SELECT id, name, type, mention_count, description
+    FROM entities WHERE id = ANY($1::int[])
+  `, [pgIntArray(hits.map((hit) => hit.id))]);
+  const byId = new Map(rows.map((row) => [Number(row.id), row]));
+  return hits.filter((hit) => byId.has(hit.id)).map((hit) => {
+    const row = byId.get(hit.id);
+    return {
+      id: hit.id, name: row.name, type: row.type,
+      mention_count: Number(row.mention_count || 0),
+      description: row.description || "",
+      match: "semantic", score: Number(hit.score.toFixed(4)),
+    };
+  });
+}
+
 // Entity-seed route (standard GraphRAG local search): match entity
 // names/aliases occurring in the question, expand two hops over
 // entity_relations, and boost slices mentioning seed/neighbor entities.
@@ -269,8 +314,8 @@ async function entityRoute(env, query) {
     if (token.length >= 3) candidates.add(token);
   }
   const cand = [...candidates].slice(0, 400);
-  if (!cand.length) return null;
-  const seedRows = await neonQuery(env, `
+  const semanticSeeds = await semanticEntitySeeds(env, query).catch(() => []);
+  const seedRows = cand.length ? await neonQuery(env, `
     SELECT e.id, e.name, e.type, e.mention_count, e.description,
            max(length(a.alias_norm)) AS match_len
     FROM entity_aliases a
@@ -279,13 +324,17 @@ async function entityRoute(env, query) {
     GROUP BY e.id, e.name, e.type, e.mention_count, e.description
     ORDER BY match_len DESC, e.mention_count DESC
     LIMIT 8
-  `, [pgTextArray(cand)]);
-  if (!seedRows.length) return null;
-  const seeds = seedRows.map((row) => ({
+  `, [pgTextArray(cand)]) : [];
+  const lexicalSeeds = seedRows.map((row) => ({
     id: Number(row.id), name: row.name, type: row.type,
     mention_count: Number(row.mention_count || 0),
     description: row.description || "",
+    match: "lexical",
   }));
+  const seenSeedIds = new Set(lexicalSeeds.map((seed) => seed.id));
+  const seeds = [...lexicalSeeds,
+    ...semanticSeeds.filter((seed) => !seenSeedIds.has(seed.id))].slice(0, 10);
+  if (!seeds.length) return null;
   const seedIds = seeds.map((seed) => seed.id);
   const relQuery = (ids, limit) => neonQuery(env, `
     SELECT r.src_id, r.dst_id, r.rel, r.note, r.slice_idx, r.source,
@@ -379,7 +428,40 @@ async function retrieve(env, query, topK) {
     vectorUsed = false;
   }
 
-  // Entity-seed route: slices mentioning seed/neighbor entities join the
+  
+// Semantic entity seeds: question vector vs entity-description vectors in
+// the Pinecone "entities" namespace (standard GraphRAG local search seed
+// matching). Silent empty on any failure or before the namespace is filled.
+async function semanticEntitySeeds(env, query) {
+  if (!env.PINECONE_API_KEY || !env.PINECONE_INDEX_HOST) return [];
+  const vector = await embedQuery(env, query);
+  if (!vector) return [];
+  const matches = await pineconeQuery(env, vector, 8, "entities");
+  const hits = matches
+    .map((match) => ({
+      id: Number(match.metadata?.entity_id ?? String(match.id).replace(/^ent_/, "")),
+      score: Number(match.score || 0),
+    }))
+    .filter((hit) => Number.isInteger(hit.id) && hit.id > 0 && hit.score >= 0.5)
+    .slice(0, 5);
+  if (!hits.length) return [];
+  const rows = await neonQuery(env, `
+    SELECT id, name, type, mention_count, description
+    FROM entities WHERE id = ANY($1::int[])
+  `, [pgIntArray(hits.map((hit) => hit.id))]);
+  const byId = new Map(rows.map((row) => [Number(row.id), row]));
+  return hits.filter((hit) => byId.has(hit.id)).map((hit) => {
+    const row = byId.get(hit.id);
+    return {
+      id: hit.id, name: row.name, type: row.type,
+      mention_count: Number(row.mention_count || 0),
+      description: row.description || "",
+      match: "semantic", score: Number(hit.score.toFixed(4)),
+    };
+  });
+}
+
+// Entity-seed route: slices mentioning seed/neighbor entities join the
   // candidate pool (or get boosted) with weight from mention hits.
   if (entity?.mentionRows?.length) {
     try {
@@ -646,7 +728,7 @@ async function tryNous(env, prompt) {
   return String(text).trim() ? { answer: stripReferenceList(text), answerMode: "nous_llm" } : null;
 }
 
-async function tryWorkersAi(env, prompt) {
+async function tryWorkersAi(env, prompt, maxTokens = 1200) {
   const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
   const result = await env.AI.run(model, {
     messages: [
@@ -654,7 +736,7 @@ async function tryWorkersAi(env, prompt) {
       { role: "user", content: prompt },
     ],
     temperature: 0.2,
-    max_tokens: 1200,
+    max_tokens: maxTokens,
   });
   const text = typeof result === "string"
     ? result
@@ -662,8 +744,76 @@ async function tryWorkersAi(env, prompt) {
   return String(text).trim() ? { answer: stripReferenceList(text), answerMode: "workers_ai" } : null;
 }
 
+
+function isMacroQuery(query) {
+  return MACRO_HINTS.some((hint) => String(query).includes(hint));
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ]);
+}
+
+// Global search (standard GraphRAG): for macro questions, map over ALL
+// named community summaries in batches, then feed the partial summaries
+// into the reduce prompt. Any failure/timeout returns null and the caller
+// falls back to the normal community route.
+async function globalCommunityMap(env, query) {
+  if (!env.AI || typeof env.AI.run !== "function") return null;
+  const rows = await neonQuery(env, `
+    SELECT id, name, summary, doc_count FROM entity_communities
+    WHERE summary IS NOT NULL AND summary <> ''
+    ORDER BY level, doc_count DESC
+  `);
+  if (!rows.length) return null;
+  const batches = [];
+  for (let i = 0; i < rows.length; i += 21) batches.push(rows.slice(i, i + 21));
+  const partials = new Array(batches.length).fill("");
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length) {
+      const index = next;
+      next += 1;
+      const batch = batches[index];
+      const prompt = [
+        "下面是文献库若干主题社区的摘要。只提取与问题相关的要点，每条注明社区名称；无关社区直接忽略。没有相关内容就只回复「无」。",
+        `问题：${query}`,
+        "",
+        ...batch.map((row) => `【社区：${row.name}】${row.summary}`),
+      ].join("\n");
+      const result = await withTimeout(tryWorkersAi(env, prompt, 600), 30000)
+        .catch(() => null);
+      if (result?.answer && result.answer.trim() !== "无") {
+        partials[index] = result.answer.trim();
+      }
+    }
+  };
+  await withTimeout(
+    Promise.all([worker(), worker(), worker()]), 75000).catch(() => null);
+  const filled = partials.filter(Boolean);
+  if (!filled.length) return null;
+  return { text: filled.join("\n"), communities: rows.length, batches: filled.length };
+}
+
 async function synthesizeAnswer(env, query, retrieval) {
-  const prompt = buildPrompt(query, retrieval);
+  let prompt = buildPrompt(query, retrieval);
+  retrieval.globalSearch = null;
+  if (isMacroQuery(query)) {
+    const globalMap = await globalCommunityMap(env, query).catch(() => null);
+    if (globalMap) {
+      retrieval.globalSearch = {
+        communities: globalMap.communities, batches: globalMap.batches,
+      };
+      prompt += [
+        "",
+        "【社区全局汇总（社区证据）】",
+        "以下是对全部主题社区摘要的分批汇总。引用社区证据时标注（社区：名称）；文献判断仍用 [编号] 标注段落证据。",
+        globalMap.text,
+      ].join("\n");
+    }
+  }
   // Workers AI 8B is primary (evidence does the heavy lifting; the model only
   // connects and polishes). Nous is the backup when its key is configured;
   // LLM_PROVIDER=nous swaps the order.
@@ -676,7 +826,8 @@ async function synthesizeAnswer(env, query, retrieval) {
     if (!attempt) continue;
     try {
       const result = await attempt();
-      if (result) return result;
+      if (result) return retrieval.globalSearch
+        ? { ...result, answerMode: `${result.answerMode}_global` } : result;
     } catch (error) {
       env.__llmError = String(error?.message || error).slice(0, 400);
     }
@@ -749,7 +900,10 @@ export async function handleQuery(request, env) {
     matched_canonical_entities: retrieval.matchedEntities,
     entity_seeds: (retrieval.entitySeeds || []).map((seed) => ({
       name: seed.name, type: seed.type, mention_count: seed.mention_count,
+      match: seed.match || "lexical",
+      ...(seed.score != null ? { score: seed.score } : {}),
     })),
+    global_search: retrieval.globalSearch || null,
     query_terms: retrieval.terms.slice(0, 12),
     mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
