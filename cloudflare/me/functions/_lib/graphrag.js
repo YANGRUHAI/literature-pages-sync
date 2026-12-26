@@ -1,5 +1,5 @@
 // Middle East Studies GraphRAG API for a same-site Cloudflare Pages Function.
-// Backend data (papers/slices/relations/communities/equiv_groups/embeddings)
+// Backend data (papers/slices/equiv_groups/entity graph tables)
 // lives in Neon Postgres; queries go through Neon's SQL-over-HTTP endpoint
 // using the DATABASE_URL Pages Secret. Vector recall is an exact pgvector
 // cosine scan (no ANN index); the question embedding comes from Workers AI.
@@ -469,104 +469,8 @@ async function retrieve(env, query, topK) {
 
   const graphEdges = [];
   const seenEdges = new Set();
-  const addEdges = (rows) => {
-    for (const row of rows || []) {
-      const key = [row.src_name, row.rel_type, row.dst_name, row.layer, row.slice_id].join("\u0000");
-      if (seenEdges.has(key)) continue;
-      seenEdges.add(key);
-      graphEdges.push({
-        src: row.src_name,
-        rel_type: row.rel_type,
-        rel_label: row.rel_label,
-        dst: row.dst_name,
-        note_zh: row.note_zh,
-        layer: row.layer,
-        src_node_id: row.src_node_id,
-        dst_node_id: row.dst_node_id,
-        slice_id: row.slice_id,
-        doc_id: row.doc_id,
-        weight: row.weight,
-      });
-    }
-  };
-
-  if (slices.length) {
-    // 3a) First hop: relations attached to the recalled slices.
-    const sliceIndexes = slices.map((slice) => slice.slice_idx);
-    const direct = await neonQuery(env, `
-      SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
-             r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
-      FROM relations r
-      LEFT JOIN slices s ON s.slice_idx = r.slice_idx
-      WHERE r.slice_idx = ANY($1::int[])
-      ORDER BY r.weight DESC
-      LIMIT 40
-    `, [pgIntArray(sliceIndexes)]);
-    addEdges(direct);
-
-    const relationQuery = async (concepts, limit) => {
-      if (!concepts.length) return [];
-      return neonQuery(env, `
-        SELECT r.src_name, r.rel_type, r.rel_label, r.dst_name, r.note_zh, r.layer,
-               r.src_node_id, r.dst_node_id, r.slice_idx, s.slice_id, r.doc_id, r.weight
-        FROM relations r
-        LEFT JOIN slices s ON s.slice_idx = r.slice_idx
-        WHERE r.src_norm = ANY($1::text[])
-           OR r.dst_norm = ANY($1::text[])
-        ORDER BY CASE WHEN r.layer = 'macro' THEN 0 ELSE 1 END, r.weight DESC
-        LIMIT $2
-      `, [pgTextArray(concepts), limit]);
-    };
-
-    // 3b) Second hop: expand through concepts reached in the first hop,
-    // plus matched aliases/entities and the strongest slice tags.
-    const firstHopConcepts = unique([
-      ...matchedEntities,
-      ...terms.filter((term) => term.length >= 2 && term.length <= 12),
-      ...slices.flatMap((slice) => slice.tags.slice(0, 4)),
-      ...graphEdges.flatMap((edge) => [edge.src, edge.dst]),
-    ]).slice(0, 24).map((concept) => concept.toLowerCase());
-    const beforeSecondHop = graphEdges.length;
-    addEdges(await relationQuery(firstHopConcepts, 35));
-
-    const secondHopConcepts = unique(
-      graphEdges.slice(beforeSecondHop).flatMap((edge) => [edge.src, edge.dst]),
-    ).slice(0, 16).map((concept) => concept.toLowerCase());
-    addEdges(await relationQuery(secondHopConcepts, 20));
-  }
-
   const communities = [];
   const seenCommunities = new Set();
-  const communityTerms = unique([...matchedEntities, ...terms])
-    .filter((term) => term.length >= 2 && term.length <= 12)
-    .slice(0, 6);
-  const communityRows = await Promise.all(communityTerms.map((term) => {
-    const like = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-    return neonQuery(env, `
-      SELECT id, name, full_chain, doc_count, slice_count, summary_zh, url
-      FROM communities
-      WHERE name LIKE $1 ESCAPE '\' OR top_entities_json LIKE $1 ESCAPE '\' OR summary_zh LIKE $1 ESCAPE '\'
-      ORDER BY doc_count DESC
-      LIMIT 3
-    `, [like]);
-  }));
-  for (const rows of communityRows) {
-    for (const row of rows) {
-      if (seenCommunities.has(row.id)) continue;
-      seenCommunities.add(row.id);
-      communities.push({
-        id: row.id,
-        name: row.name,
-        full_chain: row.full_chain,
-        doc_count: row.doc_count,
-        slice_count: row.slice_count,
-        summary_zh: row.summary_zh,
-        url: row.url || `${SITE_BASE_URL}#tag-${row.id}`,
-      });
-      if (communities.length >= (MACRO_HINTS.some((hint) => query.includes(hint)) ? 5 : 3)) break;
-    }
-    if (communities.length >= 5) break;
-  }
 
   if (entity?.edges?.length) {
     for (const row of entity.edges) {
@@ -575,7 +479,7 @@ async function retrieve(env, query, topK) {
       seenEdges.add(key);
       graphEdges.push({
         src: row.src_name,
-        rel_type: "entity",
+        rel_type: ["drives", "supports", "constrains", "compares", "risks"].includes(row.rel) ? row.rel : "entity",
         rel_label: row.rel,
         dst: row.dst_name,
         note_zh: row.note,
