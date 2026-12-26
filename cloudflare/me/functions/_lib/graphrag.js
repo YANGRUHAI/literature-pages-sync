@@ -253,16 +253,85 @@ async function vectorSearch(env, query, candidateLimit) {
   })).filter((match) => Number.isInteger(match.slice_idx) && match.slice_idx >= 0);
 }
 
+
+// Entity-seed route (standard GraphRAG local search): match entity
+// names/aliases occurring in the question, expand two hops over
+// entity_relations, and boost slices mentioning seed/neighbor entities.
+// Any failure returns null so the other five routes are unaffected.
+async function entityRoute(env, query) {
+  const candidates = new Set();
+  for (const segment of String(query).toLowerCase().match(/[\u4e00-\u9fff]+/g) || []) {
+    for (let len = Math.min(segment.length, 12); len >= 3; len -= 1) {
+      for (let i = 0; i + len <= segment.length; i += 1) candidates.add(segment.slice(i, i + len));
+    }
+  }
+  for (const token of String(query).toLowerCase().match(/[a-z0-9][a-z0-9_.-]*/g) || []) {
+    if (token.length >= 3) candidates.add(token);
+  }
+  const cand = [...candidates].slice(0, 400);
+  if (!cand.length) return null;
+  const seedRows = await neonQuery(env, `
+    SELECT e.id, e.name, e.type, e.mention_count, e.description,
+           max(length(a.alias_norm)) AS match_len
+    FROM entity_aliases a
+    JOIN entities e ON e.id = a.entity_id
+    WHERE a.alias_norm = ANY($1::text[])
+    GROUP BY e.id, e.name, e.type, e.mention_count, e.description
+    ORDER BY match_len DESC, e.mention_count DESC
+    LIMIT 8
+  `, [pgTextArray(cand)]);
+  if (!seedRows.length) return null;
+  const seeds = seedRows.map((row) => ({
+    id: Number(row.id), name: row.name, type: row.type,
+    mention_count: Number(row.mention_count || 0),
+    description: row.description || "",
+  }));
+  const seedIds = seeds.map((seed) => seed.id);
+  const relQuery = (ids, limit) => neonQuery(env, `
+    SELECT r.src_id, r.dst_id, r.rel, r.note, r.slice_idx, r.source,
+           es.name AS src_name, ed.name AS dst_name
+    FROM entity_relations r
+    JOIN entities es ON es.id = r.src_id
+    JOIN entities ed ON ed.id = r.dst_id
+    WHERE r.src_id = ANY($1::int[]) OR r.dst_id = ANY($1::int[])
+    ORDER BY CASE WHEN r.source = 'new' THEN 0 ELSE 1 END
+    LIMIT $2
+  `, [pgIntArray(ids), limit]);
+  const firstHop = await relQuery(seedIds, 40);
+  const neighborIds = unique(firstHop.flatMap((row) => [Number(row.src_id), Number(row.dst_id)]))
+    .filter((id) => !seedIds.includes(id)).slice(0, 24);
+  const secondHop = neighborIds.length ? await relQuery(neighborIds, 20) : [];
+  const mentionIds = unique([...seedIds, ...neighborIds]).slice(0, 32);
+  const mentionRows = await neonQuery(env, `
+    SELECT slice_idx, count(*)::int AS hits,
+           sum(CASE WHEN entity_id = ANY($2::int[]) THEN 2 ELSE 1 END)::int AS weight
+    FROM entity_mentions
+    WHERE entity_id = ANY($1::int[])
+    GROUP BY slice_idx
+    ORDER BY weight DESC, hits DESC
+    LIMIT 40
+  `, [pgIntArray(mentionIds), pgIntArray(seedIds)]);
+  const communities = await neonQuery(env, `
+    SELECT id, name, summary, doc_count
+    FROM entity_communities
+    WHERE name LIKE $1 ESCAPE '\\' OR summary LIKE $1 ESCAPE '\\'
+    ORDER BY doc_count DESC
+    LIMIT 3
+  `, [`%${seeds[0].name.replace(/[\\%_]/g, "\\$&")}%`]).catch(() => []);
+  return { seeds, edges: [...firstHop, ...secondHop], mentionRows, communities };
+}
+
 async function retrieve(env, query, topK) {
   const terms = extractQueryTerms(query);
   const candidateLimit = Math.max(topK * 6, 40);
 
   // Independent recalls run in parallel: keyword FTS, alias expansion, and
   // semantic vector search (Workers AI embedding + Pinecone).
-  const [initialRows, expansion, vectorHits] = await Promise.all([
+  const [initialRows, expansion, vectorHits, entity] = await Promise.all([
     ftsSearch(env, terms, candidateLimit),
     expandTerms(env, terms),
     vectorSearch(env, query, candidateLimit).catch(() => []),
+    entityRoute(env, query).catch(() => null),
   ]);
   const { expandedTerms, matchedEntities } = expansion;
   const expandedRows = expandedTerms.length > terms.length
@@ -310,6 +379,38 @@ async function retrieve(env, query, topK) {
     vectorUsed = false;
   }
 
+  // Entity-seed route: slices mentioning seed/neighbor entities join the
+  // candidate pool (or get boosted) with weight from mention hits.
+  if (entity?.mentionRows?.length) {
+    try {
+      const weightBySlice = new Map(entity.mentionRows.map(
+        (row) => [Number(row.slice_idx), Number(row.weight || 1)]));
+      const missingIds = [...weightBySlice.keys()].filter((id) => !bySlice.has(id));
+      if (missingIds.length) {
+        const rows = await neonQuery(env, `
+          SELECT
+            s.slice_idx, s.slice_id, s.doc_id, s.p_idx, s.page_range, s.title_zh,
+            s.summary_zh, s.tags_json, s.node_id,
+            p.short_label, p.title_zh AS paper_title_zh, p.authors, p.year,
+            p.journal, p.doi, p.drive_url, 0 AS bm25_score
+          FROM slices s
+          JOIN papers p ON p.p_idx = s.p_idx
+          WHERE s.slice_idx = ANY($1::int[])
+        `, [pgIntArray(missingIds)]);
+        for (const row of rows) {
+          bySlice.set(row.slice_idx, {
+            row,
+            bm25Score: 5 + Math.min(weightBySlice.get(row.slice_idx) || 1, 6),
+          });
+        }
+      }
+      for (const [sliceIdx, weight] of weightBySlice) {
+        const existing = bySlice.get(sliceIdx);
+        if (existing) existing.bm25Score += Math.min(weight, 6) * 0.8;
+      }
+    } catch { /* entity route is additive; ignore failures */ }
+  }
+
   const result = { results: [...bySlice.values()].map((item) => ({
     ...item.row,
     bm25_score: -item.bm25Score,
@@ -317,6 +418,7 @@ async function retrieve(env, query, topK) {
   if (!result.results.length) {
     return {
       terms, expandedTerms, matchedEntities, vectorUsed,
+      entitySeeds: entity?.seeds || [],
       slices: [], graphEdges: [], communities: [], conflicts: [],
     };
   }
@@ -466,6 +568,43 @@ async function retrieve(env, query, topK) {
     if (communities.length >= 5) break;
   }
 
+  if (entity?.edges?.length) {
+    for (const row of entity.edges) {
+      const key = [row.src_name, row.rel, row.dst_name, "entity", row.slice_idx].join("\u0000");
+      if (seenEdges.has(key)) continue;
+      seenEdges.add(key);
+      graphEdges.push({
+        src: row.src_name,
+        rel_type: "entity",
+        rel_label: row.rel,
+        dst: row.dst_name,
+        note_zh: row.note,
+        layer: "entity",
+        src_node_id: null,
+        dst_node_id: null,
+        slice_id: null,
+        doc_id: null,
+        weight: 1,
+      });
+    }
+  }
+  if (entity?.communities?.length) {
+    for (const row of entity.communities) {
+      const id = `entity-${row.id}`;
+      if (seenCommunities.has(id)) continue;
+      seenCommunities.add(id);
+      communities.push({
+        id,
+        name: row.name,
+        full_chain: row.name,
+        doc_count: row.doc_count,
+        slice_count: null,
+        summary_zh: row.summary,
+        url: SITE_BASE_URL,
+      });
+    }
+  }
+
   const positive = new Map();
   const negative = new Map();
   for (const edge of graphEdges) {
@@ -490,6 +629,7 @@ async function retrieve(env, query, topK) {
     expandedTerms,
     matchedEntities,
     vectorUsed,
+    entitySeeds: entity?.seeds || [],
     slices,
     graphEdges: graphEdges.slice(0, 24),
     communities,
@@ -536,6 +676,12 @@ function buildPrompt(query, retrieval) {
     "",
     `问题：${query}`,
     "",
+    ...(retrieval.entitySeeds?.some((seed) => seed.description)
+      ? ["【相关实体】",
+         ...retrieval.entitySeeds.filter((seed) => seed.description)
+           .slice(0, 5).map((seed) => `- ${seed.name}：${seed.description}`),
+         ""]
+      : []),
     "【主题社区概况】",
     ...retrieval.communities.map((community) => `- ${community.summary_zh}`),
     "",
@@ -697,6 +843,9 @@ export async function handleQuery(request, env) {
     communities: retrieval.communities,
     conflict_perspectives: retrieval.conflicts,
     matched_canonical_entities: retrieval.matchedEntities,
+    entity_seeds: (retrieval.entitySeeds || []).map((seed) => ({
+      name: seed.name, type: seed.type, mention_count: seed.mention_count,
+    })),
     query_terms: retrieval.terms.slice(0, 12),
     mode: retrieval.vectorUsed ? "pinecone_neon_graph" : "neon_fts_alias_graph",
     vector_index_active: retrieval.vectorUsed,
