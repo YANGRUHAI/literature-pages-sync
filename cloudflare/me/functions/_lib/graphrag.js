@@ -656,7 +656,7 @@ function extractiveAnswer(query, retrieval) {
 function buildPrompt(query, retrieval) {
   const lines = [
     "你是一位严谨的中东研究学术助理。只能依据下面检索到的证据回答，不得编造文献、数字或观点。",
-    "用中文回答。先给出核心结论，再分点展开逻辑链条；每个关键判断句末用 [编号] 标注对应文献。",
+    "用中文回答。先给出核心结论，再分点展开逻辑链条；每个关键判断句末标注对应证据的序号，形如 [1]、[2]。",
     "如果证据中同时存在驱动/支撑与制约/风险，明确写出张力。证据不足时直接说明。",
     "不要输出参考文献列表，页面会单独展示相关文献卡片。",
     "",
@@ -692,7 +692,9 @@ function buildPrompt(query, retrieval) {
 function stripReferenceList(text) {
   // Some models emit full-width citation brackets 【n】; the page only
   // recognizes [n] for click-to-card jumps. Normalize before returning.
-  const normalized = String(text || "").replace(/【(\d{1,2})】/g, "[$1]");
+  const normalized = String(text || "")
+    .replace(/【(\d{1,2})】/g, "[$1]")
+    .replace(/\[编号\]|【编号】|（社区：名称）/g, "");
   const lines = normalized.split(/\r?\n/);
   const cut = lines.findIndex((line) =>
     /^\s*(#{1,4}\s*)?(\*\*)?(参考文献|参考资料|引用文献|文献列表|References)(\*\*)?\s*[:：]?\s*$/.test(line));
@@ -710,7 +712,7 @@ async function tryNous(env, prompt) {
     body: JSON.stringify({
       model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
       messages: [
-        { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+        { role: "system", content: "你只依据用户提供的文献证据作答，并保留证据序号引用，形如 [1]。" },
         { role: "user", content: prompt },
       ],
       temperature: 0.2,
@@ -732,7 +734,7 @@ async function tryWorkersAi(env, prompt, maxTokens = 1200) {
   const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
   const result = await env.AI.run(model, {
     messages: [
-      { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+      { role: "system", content: "你只依据用户提供的文献证据作答，并保留证据序号引用，形如 [1]。" },
       { role: "user", content: prompt },
     ],
     temperature: 0.2,
@@ -809,7 +811,7 @@ async function preparePrompt(env, query, retrieval) {
       prompt += [
         "",
         "【社区全局汇总（社区证据）】",
-        "以下是对全部主题社区摘要的分批汇总。引用社区证据时标注（社区：名称）；文献判断仍用 [编号] 标注段落证据。",
+        "以下是对全部主题社区摘要的分批汇总。引用社区证据时在句末括注该社区的名称；文献判断仍标注段落证据序号，形如 [1]。",
         globalMap.text,
       ].join("\n");
     }
@@ -873,7 +875,7 @@ async function* streamWorkersAi(env, prompt) {
   const model = env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
   const stream = await env.AI.run(model, {
     messages: [
-      { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+      { role: "system", content: "你只依据用户提供的文献证据作答，并保留证据序号引用，形如 [1]。" },
       { role: "user", content: prompt },
     ],
     temperature: 0.2,
@@ -898,7 +900,7 @@ async function* streamNous(env, prompt) {
     body: JSON.stringify({
       model: env.LLM_MODEL || DEFAULT_LLM_MODEL,
       messages: [
-        { role: "system", content: "你只依据用户提供的文献证据作答，并保留 [编号] 引用。" },
+        { role: "system", content: "你只依据用户提供的文献证据作答，并保留证据序号引用，形如 [1]。" },
         { role: "user", content: prompt },
       ],
       temperature: 0.2,
