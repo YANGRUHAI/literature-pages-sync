@@ -2,8 +2,8 @@
 """Import the Middle East GraphRAG backend data into Neon Postgres.
 
 Sources (both read-only):
-  --slim-db  slim SQLite built by build_me_d1.py (papers/slices/relations/
-             communities/equiv_groups/meta)
+  --slim-db  slim SQLite built by build_me_d1.py (papers/slices/
+             equiv_groups/meta)
   --full-db  master me_graphrag.db; entity graph tables graph_entities /
              graph_entity_mentions / graph_relations / graph_communities
              are imported from here (mention_count>=2 subset) when present
@@ -12,7 +12,7 @@ Target: Neon Postgres via DATABASE_URL env var (direct, non-pooled endpoint
 preferred for COPY). Requires: pip install "psycopg[binary]"
 
 Vectors live in Pinecone only; Neon holds backend data (papers, slices,
-relations, communities, equiv_groups) and full-text search.
+equiv_groups, entity graph tables) and full-text search.
 """
 import argparse
 import json
@@ -32,16 +32,6 @@ CREATE TABLE slices(
   slice_idx int PRIMARY KEY, slice_id text, doc_id text, p_idx int,
   page_range text, title_zh text, summary_zh text, tags_json text,
   node_id text, search_tsv tsvector);
-CREATE TABLE relations(
-  slice_idx int NOT NULL, src_norm text NOT NULL, dst_norm text NOT NULL,
-  rel_type text NOT NULL, src_name text, rel_label text, dst_name text,
-  note_zh text, layer text, src_node_id text, dst_node_id text,
-  doc_id text, weight real,
-  PRIMARY KEY(slice_idx, src_norm, dst_norm, rel_type));
-CREATE TABLE communities(
-  id text PRIMARY KEY, name text, full_chain text, depth int,
-  doc_count int, slice_count int, summary_zh text,
-  top_entities_json text, top_relations_json text, url text);
 CREATE TABLE equiv_groups(group_id int, term_raw text, term_norm text);
 CREATE TABLE entities(
   id int PRIMARY KEY, name text, type text, aliases_json text,
@@ -59,9 +49,6 @@ CREATE TABLE entity_communities(
 INDEXES = """
 CREATE INDEX slices_search_tsv_idx ON slices USING gin(search_tsv);
 CREATE INDEX slices_p_idx_idx ON slices(p_idx);
-CREATE INDEX relations_src_norm_idx ON relations(src_norm);
-CREATE INDEX relations_dst_norm_idx ON relations(dst_norm);
-CREATE INDEX relations_slice_idx_idx ON relations(slice_idx);
 CREATE INDEX equiv_groups_term_norm_idx ON equiv_groups(term_norm);
 CREATE INDEX entities_name_idx ON entities(lower(name));
 CREATE INDEX entity_aliases_alias_norm_idx ON entity_aliases(alias_norm);
@@ -127,7 +114,7 @@ def main():
     slice_idx_by_id = {sid: idx for idx, sid in
                        rows(slim, "SELECT slice_idx, slice_id FROM slices")}
     print(f"slices={len(slice_idx_by_id)}")
-    for table in ("papers", "relations", "communities", "equiv_groups"):
+    for table in ("papers", "equiv_groups"):
         print(table, slim.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
     full = None
     if args.full_db:
@@ -184,17 +171,6 @@ def main():
                    tsvector_literal(r[5], r[6], r[7]))
                   for r in rows(slim, "SELECT slice_idx,slice_id,doc_id,p_idx,page_range,"
                                       "title_zh,summary_zh,tags_json,node_id FROM slices")))
-            copy("relations",
-                 "slice_idx,src_norm,dst_norm,rel_type,src_name,rel_label,dst_name,"
-                 "note_zh,layer,src_node_id,dst_node_id,doc_id,weight",
-                 rows(slim, "SELECT slice_idx,src_norm,dst_norm,rel_type,src_name,rel_label,"
-                            "dst_name,note_zh,layer,src_node_id,dst_node_id,doc_id,weight "
-                            "FROM relations"))
-            copy("communities",
-                 "id,name,full_chain,depth,doc_count,slice_count,summary_zh,"
-                 "top_entities_json,top_relations_json,url",
-                 rows(slim, "SELECT id,name,full_chain,depth,doc_count,slice_count,summary_zh,"
-                            "top_entities_json,top_relations_json,url FROM communities"))
             copy("equiv_groups", "group_id,term_raw,term_norm",
                  rows(slim, "SELECT group_id,term_raw,term_norm FROM equiv_groups"))
             if full is not None:
@@ -232,7 +208,7 @@ def main():
 
 
         pg.execute(INDEXES)
-        for table in ("papers", "slices", "relations", "communities",
+        for table in ("papers", "slices",
                       "equiv_groups", "entities", "entity_aliases",
                       "entity_mentions", "entity_relations", "entity_communities"):
             n = pg.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
